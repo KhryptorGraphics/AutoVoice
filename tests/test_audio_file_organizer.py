@@ -6,6 +6,7 @@ Task 2.6: Test file_organizer.py
 - Test cleanup of old files
 """
 import json
+import numpy as np
 import pytest
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
@@ -14,6 +15,32 @@ from auto_voice.audio.file_organizer import (
     FileOrganizer,
     organize_by_identified_artist,
 )
+from auto_voice.db import schema
+
+
+@pytest.fixture
+def isolated_sqlite_db(tmp_path, monkeypatch):
+    """Run against a throwaway SQLite DB with CWD-relative defaults under tmp_path.
+
+    ``auto_voice.db.schema`` resolves the backend at import (MySQL by default)
+    and caches the engine/session factory in module globals, so both the
+    module attributes and the caches must be reset; the env var alone is too
+    late once the module is imported. ``FileOrganizer()`` defaults to
+    CWD-relative ``data/...`` dirs, so chdir keeps the repo's real data/ out.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('AUTOVOICE_DB_TYPE', 'sqlite')
+    monkeypatch.setattr(schema, 'DATABASE_TYPE', 'sqlite')
+    monkeypatch.setattr(schema, 'DATABASE_PATH', tmp_path / 'autovoice_test.db')
+    schema.close_database()
+    schema.init_database(db_type='sqlite')
+    assert schema.get_engine().dialect.name == 'sqlite'
+    try:
+        yield tmp_path / 'autovoice_test.db'
+    finally:
+        # Dispose before monkeypatch restores DATABASE_TYPE/PATH so no engine
+        # bound to this temp DB leaks into later tests.
+        schema.close_database()
 
 
 @pytest.fixture
@@ -62,9 +89,12 @@ class TestFileOrganizerInit:
     """Test FileOrganizer initialization."""
 
     @pytest.mark.smoke
-    def test_init_default(self):
+    def test_init_default(self, tmp_path, monkeypatch):
         """Test default initialization."""
+        monkeypatch.chdir(tmp_path)  # defaults are CWD-relative and get mkdir'd
         organizer = FileOrganizer()
+        assert (tmp_path / 'data' / 'training_vocals').is_dir()
+        assert (tmp_path / 'data' / 'voice_profiles').is_dir()
         assert organizer.training_vocals_dir == Path('data/training_vocals')
         assert organizer.voice_profiles_dir == Path('data/voice_profiles')
 
@@ -322,19 +352,51 @@ class TestFileOrganizerIntegration:
     """Integration tests for file organization."""
 
     @patch('auto_voice.audio.speaker_matcher.run_speaker_matching')
-    def test_full_organization_pipeline(self, mock_matching, tmp_path):
-        """Test complete organization pipeline."""
-        mock_matching.return_value = {
+    def test_full_organization_pipeline(self, mock_matching, isolated_sqlite_db, tmp_path):
+        """Test complete organization pipeline against a real (temp SQLite) DB."""
+        from auto_voice.db import operations as ops
+
+        matching_stats = {
             'artists': {},
             'clustering': {'clusters_created': 2},
             'matching': {'matches_found': 1},
         }
+        mock_matching.return_value = matching_stats
+
+        # Seed in FK order: track -> embedding -> cluster -> membership.
+        ops.upsert_track('trk1', title='Song', artist_name='Test Artist')
+        emb_id = ops.add_speaker_embedding(
+            'trk1', 'SPEAKER_01', np.random.default_rng(0).standard_normal(512)
+        )
+        cluster_id = ops.create_cluster('Test Artist')
+        ops.add_to_cluster(cluster_id, emb_id, confidence=0.9)
+        ops.create_cluster('Unknown Speaker 1')  # counted but skipped
+
+        # Vocals currently filed under an opaque profile UUID (CWD is tmp_path).
+        featured = tmp_path / 'data' / 'training_vocals' / 'featured' / 'old-uuid-456'
+        featured.mkdir(parents=True)
+        wav = featured / 'trk1_SPEAKER_01_isolated.wav'
+        wav.write_bytes(b'RIFF')
 
         stats = organize_by_identified_artist(dry_run=True)
 
-        assert 'speaker_matching' in stats
-        assert 'file_organization' in stats
-        assert 'profile_generation' in stats
+        mock_matching.assert_called_once_with()
+        assert stats['speaker_matching'] == matching_stats
+
+        org = stats['file_organization']
+        assert org['dry_run'] is True
+        assert org['clusters_processed'] == 2
+        assert org['files_moved'] == 1          # would move the one wav
+        assert org['profiles_renamed'] == 0      # dry run renames nothing
+        assert org['errors'] == []
+        assert wav.exists()
+        assert not (featured.parent / 'test_artist').exists()
+
+        gen = stats['profile_generation']
+        assert gen['dry_run'] is True
+        assert gen['profiles_created'] == 1
+        assert gen['total_mappings'] == 1
+        assert not (featured / 'speaker_profiles.json').exists()
 
     def test_directory_structure_creation(self, file_organizer):
         """Test that required directories are created."""

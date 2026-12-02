@@ -593,18 +593,32 @@ class TestConsistencyIntegration:
 
         cond = torch.randn(1, 64, 32, device=device)
 
-        # Warmup
-        for _ in range(3):
-            student.infer(cond)
+        # Measure single-stream latency. torch defaults to one intra-op thread
+        # per core; on a busy many-core host those threads thrash each other
+        # and the number tracks host load, not the model. Pin intra-op threads
+        # for the measurement (warmup included) and restore the process-global
+        # setting afterwards. Interop threads are left alone: they cannot be
+        # changed once parallel work has run in this process.
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            # Warmup
+            for _ in range(3):
+                student.infer(cond)
 
-        # Measure
-        times = []
-        for _ in range(10):
-            start = time.perf_counter()
-            student.infer(cond)
-            elapsed = time.perf_counter() - start
-            times.append(elapsed * 1000)  # ms
+            # Measure
+            times = []
+            for _ in range(10):
+                start = time.perf_counter()
+                out = student.infer(cond)
+                elapsed = time.perf_counter() - start
+                times.append(elapsed * 1000)  # ms
+        finally:
+            torch.set_num_threads(prev_threads)
+        assert torch.get_num_threads() == prev_threads
 
+        assert out.shape == (1, 80, 32)
+        assert torch.isfinite(out).all()
         avg_ms = np.mean(times)
         # Keep the small-model CPU path within a pragmatic realtime budget.
         assert avg_ms < 100.0, f"Inference too slow: {avg_ms:.1f}ms (target <100ms)"

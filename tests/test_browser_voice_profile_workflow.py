@@ -1,81 +1,231 @@
-"""Browser automation tests for voice profile training UI workflow.
+"""Local browser smoke tests for the AutoVoice web UI on a real X display.
 
-Uses xdotool + Chromium on VNC display for visual validation.
-Tests the complete UI workflow from user perspective.
+Runs a real Chromium on the X/VNC display :99 against a locally running
+AutoVoice stack and asserts only what this host can observe:
+
+* over HTTP, that the frontend serves the app document and proxies the API
+  (``/health`` and ``/api/v1/voice/profiles``) to the backend;
+* through xdotool, that a fresh Chromium window reaches the AutoVoice document
+  (its window title), i.e. not a connection-refused or certificate error page;
+* through an ImageMagick ``import`` screenshot, that the app actually painted
+  UI on top of the flat ``bg-gray-900`` page background.
+
+Feature workflows (profile creation, training, diarization, YouTube ingest,
+karaoke) are covered with ``data-testid`` selectors by the Playwright specs in
+``frontend/e2e`` (``npm run test:e2e`` / ``npm run test:e2e:live``), not here.
+The project is local-only: these tests never load an external URL.
+
+Target: ``AUTOVOICE_APP_URL`` (default ``http://localhost:3443``), the Vite
+frontend a user opens. It proxies ``/api``, ``/health`` and ``/socket.io`` to
+the backend (dev port 10600); the backend itself serves no UI. Under
+``scripts/local_https_dev.sh`` use ``AUTOVOICE_APP_URL=https://localhost:3443``;
+the self-signed certificate is accepted for loopback hosts only.
 
 VNC Display: :99 (accessible at http://192.168.1.64:16080/vnc.html)
+
+Host prerequisites (environment tooling, not product behaviour): an X/VNC
+display on :99 reachable via ``xdpyinfo``, ``xdotool``, ``chromium-browser``
+and ImageMagick ``import``. When any is missing the whole module is skipped
+with the missing pieces named in the skip reason. Set
+``AUTOVOICE_BROWSER_TESTS=1`` on a host that is meant to run this lane: the
+skip is then disabled and missing tooling (or a stack that is not running)
+fails the tests loudly.
 """
 
-import json
 import os
+import shutil
 import subprocess
 import time
-from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
-import soundfile as sf
-
+import requests
 
 # ============================================================================
 # Configuration
 # ============================================================================
 
 VNC_DISPLAY = ':99'
-APP_URL = 'http://localhost:5000'
-TEST_TIMEOUT = 300  # 5 minutes
+APP_URL = os.environ.get('AUTOVOICE_APP_URL', 'http://localhost:3443').rstrip('/')
+APP_TITLE = 'AutoVoice - Voice Conversion'  # <title> in frontend/index.html
+HTTP_TIMEOUT = 15  # seconds per request
+WINDOW_TIMEOUT = 60  # seconds for the Chromium window to reach the app document
+RENDER_TIMEOUT = 60  # seconds for the app to paint UI after the window appears
+# Grey-level standard deviation of the page region of the app window. The page
+# background is a flat bg-gray-900, so a document where React never mounted
+# scores ~0; nav text, icons and panels push it well above this floor.
+MIN_RENDERED_STDDEV = 2.0
+# Chromium can draw light info bars (e.g. the --no-sandbox warning) above the
+# page, which alone would satisfy the std-dev check. The dark-themed page
+# starts at the first pixel row whose median grey is below this value.
+PAGE_ROW_MAX_MEDIAN = 100
+
+_LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
+_APP_URL_PARTS = urlsplit(APP_URL)
+# Self-signed dev certificates (scripts/local_https_dev.sh) are accepted only
+# for a loopback target; anything else keeps normal certificate checks.
+_TRUST_LOOPBACK_TLS = (
+    _APP_URL_PARTS.scheme == 'https' and _APP_URL_PARTS.hostname in _LOOPBACK_HOSTS
+)
+
+REQUIRED_BINARIES = ('xdpyinfo', 'xdotool', 'chromium-browser', 'import')
+BROWSER_TESTS_REQUIRED = os.environ.get('AUTOVOICE_BROWSER_TESTS') == '1'
 
 
-def run_xdo(command: str) -> str:
-    """Run xdotool command on VNC display."""
-    full_cmd = f'DISPLAY={VNC_DISPLAY} xdotool {command}'
-    result = subprocess.run(full_cmd, shell=True, capture_output=True, text=True)
-    return result.stdout.strip()
+def _display_env() -> dict:
+    return {**os.environ, 'DISPLAY': VNC_DISPLAY}
 
 
-def launch_browser(url: str) -> None:
-    """Launch Chromium on VNC display."""
-    cmd = f'DISPLAY={VNC_DISPLAY} chromium-browser --no-sandbox --disable-gpu --start-maximized "{url}" &'
-    subprocess.Popen(cmd, shell=True)
-    time.sleep(5)  # Wait for browser to start
+def _probe_display(display: str) -> subprocess.CompletedProcess:
+    """Run ``xdpyinfo`` against ``display`` (list args: no shell semantics)."""
+    return subprocess.run(
+        ['xdpyinfo'],
+        env={**os.environ, 'DISPLAY': display},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
 
 
-def find_browser_window() -> str:
-    """Find Chromium window ID."""
-    window_id = run_xdo('search --name "Chromium" | head -1')
-    if not window_id:
-        window_id = run_xdo('search --name "AutoVoice" | head -1')
-    return window_id
+def _display_reachable(display: str) -> bool:
+    if shutil.which('xdpyinfo') is None:
+        return False
+    try:
+        return _probe_display(display).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def click_at(x: int, y: int) -> None:
-    """Click at coordinates on VNC display."""
-    run_xdo(f'mousemove {x} {y} click 1')
-    time.sleep(0.5)
+def _missing_browser_tooling() -> list:
+    missing = [name for name in REQUIRED_BINARIES if shutil.which(name) is None]
+    if 'xdpyinfo' not in missing and not _display_reachable(VNC_DISPLAY):
+        missing.append(f'X display {VNC_DISPLAY}')
+    return missing
 
 
-def type_text(text: str) -> None:
-    """Type text on VNC display."""
-    run_xdo(f'type "{text}"')
-    time.sleep(0.3)
+_MISSING_TOOLING = [] if BROWSER_TESTS_REQUIRED else _missing_browser_tooling()
+
+pytestmark = [
+    pytest.mark.browser,
+    pytest.mark.skipif(
+        bool(_MISSING_TOOLING),
+        reason=(
+            'browser automation tooling unavailable: ' + ', '.join(_MISSING_TOOLING)
+            + ' (set AUTOVOICE_BROWSER_TESTS=1 to require it)'
+        ),
+    ),
+]
 
 
-def press_key(key: str) -> None:
-    """Press a key on VNC display."""
-    run_xdo(f'key {key}')
-    time.sleep(0.3)
+# ============================================================================
+# Helpers
+# ============================================================================
+
+def _http_get(path: str) -> requests.Response:
+    return requests.get(
+        f'{APP_URL}{path}', timeout=HTTP_TIMEOUT, verify=not _TRUST_LOOPBACK_TLS
+    )
 
 
-def screenshot(filename: str) -> None:
-    """Take screenshot of VNC display."""
-    cmd = f'DISPLAY={VNC_DISPLAY} import -window root {filename}'
-    subprocess.run(cmd, shell=True)
+def _xdotool(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ['xdotool', *args], env=_display_env(), capture_output=True, text=True, timeout=15
+    )
 
 
-def close_browser() -> None:
-    """Close Chromium browser."""
-    run_xdo('search --name "Chromium" windowkill')
-    time.sleep(1)
+def _window_name(window_id: str) -> str:
+    result = _xdotool('getwindowname', window_id)
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def _visible_windows() -> dict:
+    """Map visible, named top-level window ids on the display to their titles."""
+    # xdotool exits 1 when nothing matches; an empty stdout covers that case.
+    result = _xdotool('search', '--onlyvisible', '--name', '.')
+    return {wid: _window_name(wid) for wid in result.stdout.split()}
+
+
+def _wait_for_app_window(preexisting: set, timeout: float) -> str:
+    """Return the id of a window opened after ``preexisting`` titled APP_TITLE."""
+    deadline = time.monotonic() + timeout
+    seen = {}
+    while time.monotonic() < deadline:
+        for wid, title in _visible_windows().items():
+            if wid in preexisting:
+                continue
+            seen[wid] = title
+            if title.startswith(APP_TITLE):
+                return wid
+        time.sleep(1)
+    pytest.fail(
+        f'no new window titled {APP_TITLE!r} within {timeout:.0f}s for {APP_URL}; '
+        f'new windows seen: {seen or "none"}'
+    )
+
+
+def _parse_pgm(data: bytes) -> np.ndarray:
+    """Decode a binary PGM (P5) image into a (height, width) array."""
+    tokens = []
+    pos = 0
+    while len(tokens) < 4:
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b'#':  # header comment
+            pos = data.index(b'\n', pos) + 1
+            continue
+        start = pos
+        while pos < len(data) and not data[pos:pos + 1].isspace():
+            pos += 1
+        tokens.append(data[start:pos])
+    pos += 1  # exactly one whitespace byte separates maxval from the raster
+    magic, width, height, maxval = tokens[0], int(tokens[1]), int(tokens[2]), int(tokens[3])
+    assert magic == b'P5', f'expected binary PGM, got {magic!r}'
+    dtype = np.uint8 if maxval < 256 else np.dtype('>u2')
+    return np.frombuffer(data, dtype=dtype, count=width * height, offset=pos).reshape(
+        height, width
+    )
+
+
+def _grab_window_grey(window_id: str) -> np.ndarray:
+    """Screenshot one window via ImageMagick ``import`` as an 8-bit grey array."""
+    result = subprocess.run(
+        ['import', '-window', window_id, '-colorspace', 'Gray', '-depth', '8', 'pgm:-'],
+        env=_display_env(),
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors='replace')[:500]
+    return _parse_pgm(result.stdout)
+
+
+def _page_region(grey: np.ndarray):
+    """Rows of the window from where the dark app page starts, or None."""
+    dark_rows = np.flatnonzero(np.median(grey, axis=1) < PAGE_ROW_MAX_MEDIAN)
+    return grey[dark_rows[0]:] if dark_rows.size else None
+
+
+def _launch_chromium(url: str, profile_dir) -> subprocess.Popen:
+    """Start an isolated Chromium app window (throwaway profile, no browser UI)."""
+    args = [
+        'chromium-browser',
+        f'--user-data-dir={profile_dir}',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-gpu',
+        '--window-position=0,0',
+        '--window-size=1280,800',
+        # App mode: the window holds only the page (no tab strip/omnibox), so
+        # the screenshot measures the app and the title is the document title.
+        f'--app={url}',
+    ]
+    if os.geteuid() == 0:
+        args.append('--no-sandbox')  # Chromium refuses to start as root otherwise
+    if _TRUST_LOOPBACK_TLS:
+        args.append('--ignore-certificate-errors')
+    return subprocess.Popen(
+        args, env=_display_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
 
 
 # ============================================================================
@@ -83,371 +233,110 @@ def close_browser() -> None:
 # ============================================================================
 
 @pytest.fixture
-def sample_rate():
-    """Audio sample rate."""
-    return 24000
+def chromium_app(tmp_path):
+    """Launch Chromium on APP_URL; yield the window ids that existed before it."""
+    # Absent tooling is handled by the module-level skip (or is a hard failure
+    # under AUTOVOICE_BROWSER_TESTS=1). A display that vanished after
+    # collection is a real failure, not a skip.
+    if not _display_reachable(VNC_DISPLAY):
+        pytest.fail(f'X display {VNC_DISPLAY} not reachable via xdpyinfo')
 
-
-@pytest.fixture
-def test_audio_dir(tmp_path):
-    """Create test audio files."""
-    audio_dir = tmp_path / 'test_audio'
-    audio_dir.mkdir()
-
-    # Generate 3 voice samples
-    for i in range(3):
-        audio = generate_test_audio(10.0, 24000, base_freq=440.0 + i * 20)
-        sf.write(audio_dir / f'sample_{i}.wav', audio, 24000)
-
-    # Generate a song for conversion
-    song = generate_test_audio(8.0, 24000, base_freq=330.0)
-    sf.write(audio_dir / 'test_song.wav', song, 24000)
-
-    return audio_dir
-
-
-def generate_test_audio(duration: float, sr: int, base_freq: float = 440.0) -> np.ndarray:
-    """Generate synthetic voice audio."""
-    t = np.linspace(0, duration, int(duration * sr), dtype=np.float32)
-    audio = 0.5 * np.sin(2 * np.pi * base_freq * t)
-    audio += 0.25 * np.sin(2 * np.pi * base_freq * 2 * t)
-    return audio.astype(np.float32)
-
-
-@pytest.fixture
-def browser_session():
-    """Setup and teardown browser session."""
-    # Ensure VNC is running
-    vnc_check = subprocess.run(
-        f'DISPLAY={VNC_DISPLAY} xdpyinfo &> /dev/null',
-        shell=True
-    )
-    if vnc_check.returncode != 0:
-        pytest.skip("VNC display :99 not available")
-
-    # Launch browser
-    launch_browser(APP_URL)
-
-    yield
-
-    # Cleanup
-    close_browser()
+    preexisting = set(_visible_windows())
+    proc = _launch_chromium(APP_URL, tmp_path / 'chromium-profile')
+    try:
+        yield preexisting
+    finally:
+        # Stop only the instance this test started; never kill other windows
+        # on the shared display by name.
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
 
 
 # ============================================================================
 # Test Cases
 # ============================================================================
 
-@pytest.mark.browser
+class TestFrontendServing:
+    """The frontend a user opens serves the app and reaches the backend."""
+
+    def test_frontend_serves_app_and_proxies_api(self):
+        index = _http_get('/')
+        assert index.status_code == 200, f'{APP_URL}/ -> {index.status_code}'
+        assert f'<title>{APP_TITLE}</title>' in index.text
+        assert 'id="root"' in index.text
+
+        health = _http_get('/health')
+        assert health.status_code == 200, health.text[:300]
+        assert health.json()['status'] in ('healthy', 'degraded')
+
+        profiles = _http_get('/api/v1/voice/profiles')
+        assert profiles.status_code == 200, profiles.text[:300]
+        assert isinstance(profiles.json(), list)
+
+
 @pytest.mark.slow
-class TestVoiceProfilePageUI:
-    """Test VoiceProfilePage UI workflow (Phase 1)."""
-
-    def test_navigate_to_profiles_page(self, browser_session):
-        """Test Task 1.1: Navigate to profiles page."""
-        # Wait for page load
-        time.sleep(3)
-
-        # Click on "Voice Profiles" link/button
-        # Coordinates depend on UI layout - adjust as needed
-        click_at(200, 100)  # Example: navigation menu
-        time.sleep(2)
-
-        screenshot('/tmp/profiles_page.png')
-
-    def test_create_new_profile(self, browser_session, test_audio_dir):
-        """Test Task 1.1: Create profile via UI."""
-        time.sleep(3)
-
-        # Navigate to profiles
-        click_at(200, 100)
-        time.sleep(2)
-
-        # Click "Create Profile" button
-        click_at(960, 200)  # Center-top area
-        time.sleep(1)
-
-        # Enter profile name
-        type_text('Browser Test Artist')
-        press_key('Tab')
-        time.sleep(1)
-
-        # Upload sample file
-        # Click file input
-        click_at(960, 400)
-        time.sleep(1)
-
-        # In file dialog, type path
-        press_key('ctrl+l')  # Focus location bar
-        type_text(str(test_audio_dir / 'sample_0.wav'))
-        press_key('Return')
-        time.sleep(2)
-
-        # Submit form
-        press_key('Return')
-        time.sleep(3)
-
-        screenshot('/tmp/profile_created.png')
-
-    def test_upload_additional_samples(self, browser_session, test_audio_dir):
-        """Test Task 1.2: Upload samples to existing profile."""
-        time.sleep(3)
-
-        # Navigate to profiles
-        click_at(200, 100)
-        time.sleep(2)
-
-        # Click on first profile in list
-        click_at(960, 350)
-        time.sleep(2)
-
-        # Click "Upload Sample" button
-        click_at(1200, 300)
-        time.sleep(1)
-
-        # Upload file
-        click_at(960, 400)
-        time.sleep(1)
-        press_key('ctrl+l')
-        type_text(str(test_audio_dir / 'sample_1.wav'))
-        press_key('Return')
-        time.sleep(2)
-
-        screenshot('/tmp/samples_uploaded.png')
-
-
-@pytest.mark.browser
-@pytest.mark.slow
-class TestTrainingConfigUI:
-    """Test TrainingConfigPanel UI (Phase 2)."""
-
-    def test_configure_training_settings(self, browser_session):
-        """Test Task 2.1: Configure training parameters."""
-        time.sleep(3)
-
-        # Navigate to profile with samples
-        click_at(200, 100)
-        time.sleep(2)
-        click_at(960, 350)  # Select profile
-        time.sleep(2)
-
-        # Switch to Config tab
-        click_at(600, 250)  # Config tab
-        time.sleep(1)
-
-        # Adjust epoch slider
-        click_at(800, 400)  # Epochs slider
-        time.sleep(0.5)
-
-        # Adjust learning rate
-        click_at(800, 500)  # Learning rate control
-        time.sleep(0.5)
-
-        screenshot('/tmp/training_config.png')
-
-    def test_start_training_job(self, browser_session):
-        """Test Task 2.2: Start training job."""
-        time.sleep(3)
-
-        # Navigate to profile
-        click_at(200, 100)
-        time.sleep(2)
-        click_at(960, 350)
-        time.sleep(2)
-
-        # Click "Start Training" button
-        click_at(960, 600)
-        time.sleep(2)
-
-        # Verify training started
-        # Should see progress indicator
-        screenshot('/tmp/training_started.png')
-
-    def test_monitor_training_progress(self, browser_session):
-        """Test Task 2.3: Monitor training progress."""
-        time.sleep(3)
-
-        # Navigate to profile
-        click_at(200, 100)
-        time.sleep(2)
-        click_at(960, 350)
-        time.sleep(2)
-
-        # Switch to Jobs tab
-        click_at(800, 250)
-        time.sleep(1)
-
-        # Take screenshots over time to show progress
-        for i in range(5):
-            time.sleep(10)
-            screenshot(f'/tmp/training_progress_{i}.png')
-
-            # Check if training completed
-            # Look for completion indicator
-
-
-@pytest.mark.browser
-@pytest.mark.slow
-class TestDiarizationUI:
-    """Test diarization UI workflow (Phase 1)."""
-
-    def test_run_diarization(self, browser_session, test_audio_dir):
-        """Test Task 1.3: Run diarization on audio."""
-        time.sleep(3)
-
-        # Navigate to diarization page/section
-        click_at(300, 100)  # Diarization link
-        time.sleep(2)
-
-        # Upload multi-speaker audio
-        click_at(960, 300)
-        time.sleep(1)
-        press_key('ctrl+l')
-        type_text(str(test_audio_dir / 'test_song.wav'))
-        press_key('Return')
-        time.sleep(2)
-
-        # Click "Run Diarization"
-        click_at(960, 400)
-        time.sleep(5)  # Wait for processing
-
-        screenshot('/tmp/diarization_result.png')
-
-    def test_assign_segment_to_profile(self, browser_session):
-        """Test Task 1.4: Assign diarized segment to profile."""
-        time.sleep(3)
-
-        # After diarization completes
-        # Click on a speaker segment
-        click_at(500, 600)
-        time.sleep(1)
-
-        # Click "Assign to Profile"
-        click_at(960, 700)
-        time.sleep(1)
-
-        # Select profile from dropdown
-        click_at(960, 400)
-        time.sleep(1)
-        press_key('Down')
-        press_key('Return')
-        time.sleep(2)
-
-        screenshot('/tmp/segment_assigned.png')
-
-
-@pytest.mark.browser
-@pytest.mark.slow
-class TestYouTubeMultiArtistUI:
-    """Test YouTube multi-artist workflow (Phase 3)."""
-
-    def test_youtube_url_input(self, browser_session):
-        """Test Task 3.1: Enter YouTube URL with featured artists."""
-        time.sleep(3)
-
-        # Navigate to YouTube download page
-        click_at(400, 100)
-        time.sleep(2)
-
-        # Enter YouTube URL
-        click_at(960, 300)
-        type_text('https://www.youtube.com/watch?v=dQw4w9WgXcQ')
-        time.sleep(2)
-
-        # Click "Detect Artists" or similar
-        click_at(960, 400)
-        time.sleep(3)
-
-        screenshot('/tmp/youtube_artists_detected.png')
-
-    def test_create_profiles_for_artists(self, browser_session):
-        """Test Task 3.4: Auto-create profiles from detected artists."""
-        time.sleep(3)
-
-        # After artist detection
-        # Click "Create Profiles for All Artists"
-        click_at(960, 600)
-        time.sleep(3)
-
-        # Verify profiles created
-        screenshot('/tmp/artist_profiles_created.png')
-
-
-@pytest.mark.browser
-@pytest.mark.slow
-class TestKaraokeWithAdapter:
-    """Test karaoke page with trained adapter (Phase 4)."""
-
-    def test_select_trained_profile_in_karaoke(self, browser_session):
-        """Test Task 4.1: Use trained profile in realtime pipeline."""
-        time.sleep(3)
-
-        # Navigate to karaoke page
-        click_at(500, 100)
-        time.sleep(2)
-
-        # Select profile with trained adapter
-        click_at(300, 300)  # Profile dropdown
-        time.sleep(1)
-        press_key('Down')
-        press_key('Return')
-        time.sleep(2)
-
-        # Verify adapter info is shown
-        screenshot('/tmp/karaoke_with_adapter.png')
-
-    def test_start_karaoke_session(self, browser_session):
-        """Test starting karaoke session with adapter."""
-        time.sleep(3)
-
-        # Navigate to karaoke
-        click_at(500, 100)
-        time.sleep(2)
-
-        # Select profile
-        click_at(300, 300)
-        time.sleep(1)
-        press_key('Down')
-        press_key('Return')
-        time.sleep(2)
-
-        # Upload/select song
-        click_at(960, 400)
-        time.sleep(2)
-
-        # Start session
-        click_at(960, 600)
-        time.sleep(3)
-
-        screenshot('/tmp/karaoke_session_active.png')
+class TestAppInChromium:
+    """A real Chromium on the X display loads and paints the AutoVoice app."""
+
+    def test_app_window_loads_and_renders(self, chromium_app):
+        window_id = _wait_for_app_window(chromium_app, WINDOW_TIMEOUT)
+
+        def rendered(page):
+            return page is not None and float(page.std()) > MIN_RENDERED_STDDEV
+
+        deadline = time.monotonic() + RENDER_TIMEOUT
+        grey = _grab_window_grey(window_id)
+        page = _page_region(grey)
+        while not rendered(page) and time.monotonic() < deadline:
+            time.sleep(1)
+            grey = _grab_window_grey(window_id)
+            page = _page_region(grey)
+
+        height, width = grey.shape
+        assert width >= 640 and height >= 400, f'unexpected window size {width}x{height}'
+        assert page is not None, 'no dark app page in the window (light/error page shown)'
+        assert page.shape[0] >= height // 2, f'page region only {page.shape[0]}/{height} rows'
+        assert rendered(page), (
+            f'app page still a flat background after {RENDER_TIMEOUT}s '
+            f'(grey std {page.std():.2f}); React did not render'
+        )
+        # Still on the app document after rendering (no redirect/error page).
+        assert _window_name(window_id).startswith(APP_TITLE)
 
 
 # ============================================================================
 # Utility Tests
 # ============================================================================
 
-@pytest.mark.browser
 class TestBrowserSetup:
-    """Verify browser automation is working."""
+    """Verify browser automation tooling is installed and actually runs."""
 
     def test_vnc_display_available(self):
         """Check VNC display is accessible."""
-        result = subprocess.run(
-            f'DISPLAY={VNC_DISPLAY} xdpyinfo',
-            shell=True,
-            capture_output=True
-        )
-        assert result.returncode == 0, "VNC display :99 not running"
+        assert shutil.which('xdpyinfo'), "xdpyinfo not installed"
+        result = _probe_display(VNC_DISPLAY)
+        assert result.returncode == 0, f"VNC display {VNC_DISPLAY} not running"
+        assert 'screen #0' in result.stdout, result.stdout[:500]
 
     def test_xdotool_available(self):
-        """Check xdotool is installed."""
-        result = subprocess.run('which xdotool', shell=True, capture_output=True)
-        assert result.returncode == 0, "xdotool not installed"
+        """Check xdotool is installed and executes."""
+        assert shutil.which('xdotool'), "xdotool not installed"
+        result = subprocess.run(['xdotool', 'version'], capture_output=True, text=True,
+                                timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert 'xdotool' in result.stdout.lower()
 
     def test_chromium_available(self):
-        """Check Chromium is installed."""
-        result = subprocess.run('which chromium-browser', shell=True, capture_output=True)
-        assert result.returncode == 0, "chromium-browser not installed"
+        """Check Chromium is installed and executes."""
+        assert shutil.which('chromium-browser'), "chromium-browser not installed"
+        result = subprocess.run(['chromium-browser', '--version'], capture_output=True,
+                                text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        assert 'chromium' in result.stdout.lower()
 
 
 if __name__ == '__main__':
