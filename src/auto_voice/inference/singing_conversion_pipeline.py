@@ -44,12 +44,19 @@ def _voiced_fraction(audio: np.ndarray, sample_rate: int, max_s: float = 20.0) -
     (calibrated leads: 0.76-0.87); harmony stacks / textures it would butcher
     score low (calibrated: 0.14-0.51). Measured on up to ``max_s`` of active
     audio with pyin fmin=80 fmax=1000, matching the calibration convention.
+
+    The calibration used librosa 0.10.x pyin. librosa 0.11 changed the YIN
+    difference function, which reads noise as 43% voiced and moves vocals by up
+    to +0.12. The measurement therefore goes through ``pyin_voiced_flags``,
+    which keeps the 0.10.x algorithm whatever librosa is installed.
     """
-    import librosa
+    from .pyin_calibrated import pyin_voiced_flags
 
     a = np.asarray(audio, dtype=np.float32)[: int(max_s * sample_rate)]
-    _, voiced_flag, _ = librosa.pyin(a, fmin=80, fmax=1000, sr=sample_rate)
-    if voiced_flag is None or len(voiced_flag) == 0:
+    if a.size == 0:
+        return 0.0
+    voiced_flag = pyin_voiced_flags(a, fmin=80, fmax=1000, sr=sample_rate)
+    if len(voiced_flag) == 0:
         return 0.0
     return float(np.mean(voiced_flag))
 

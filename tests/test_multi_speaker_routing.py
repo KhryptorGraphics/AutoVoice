@@ -46,20 +46,157 @@ class FakeDiarizer:
         return self._result
 
 
+GOLDEN_SR = 8000
+
+
+def _mixed_signal(sr=GOLDEN_SR):
+    """6 s: clean note, noise, triad, glide, noise, noisy note (1 s each)."""
+    rng = np.random.default_rng(1)
+    t = np.arange(sr) / sr
+    segs = [
+        0.5 * np.sin(2 * np.pi * 220 * t),
+        0.1 * rng.standard_normal(sr),
+        0.3 * (np.sin(2 * np.pi * 220 * t) + np.sin(2 * np.pi * 277.2 * t)
+               + np.sin(2 * np.pi * 329.6 * t)),
+        0.5 * np.sin(2 * np.pi * (150 * t + 150 * t ** 2)),
+        0.1 * rng.standard_normal(sr),
+        0.4 * np.sin(2 * np.pi * 330 * t) + 0.05 * rng.standard_normal(sr),
+    ]
+    return np.concatenate(segs).astype(np.float32)
+
+
+def _golden_signal(name, sr=GOLDEN_SR):
+    t = np.arange(3 * sr) / sr
+    half = int(1.5 * sr)
+    if name == 'noise':
+        return (np.random.default_rng(0).standard_normal(3 * sr) * 0.1).astype(np.float32)
+    if name == 'sine_220':
+        return (0.5 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    if name == 'vibrato_220':  # +-6 Hz at 5.5 Hz
+        phase = 2 * np.pi * 220 * t + (6.0 / 5.5) * np.sin(2 * np.pi * 5.5 * t)
+        return (0.5 * np.sin(phase)).astype(np.float32)
+    if name == 'tone_then_noise':
+        return np.concatenate([
+            0.5 * np.sin(2 * np.pi * 220 * t[:half]),
+            0.1 * np.random.default_rng(3).standard_normal(half),
+        ]).astype(np.float32)
+    if name == 'mixed_6s':
+        return _mixed_signal(sr)
+    raise KeyError(name)
+
+
+# (voiced frames, frames) from librosa 0.10.2.post1
+# librosa.pyin(y, fmin=80, fmax=1000, sr=8000), the calibration convention.
+# librosa 0.11.0 reads: noise 20/47, sine 47/47, vibrato 47/47,
+# tone_then_noise 39/47, mixed_6s 82/94.
+CALIBRATION_GOLDEN = {
+    'noise': (0, 47),
+    'sine_220': (46, 47),
+    'vibrato_220': (46, 47),
+    'tone_then_noise': (29, 47),  # intermediate, between the 0.6 and 0.65 gates
+    'mixed_6s': (66, 94),  # intermediate, right at the 0.7 backing-whole gate
+}
+
+
+def _librosa_minor():
+    import librosa
+
+    return tuple(int(p) for p in librosa.__version__.split('.')[:2])
+
+
 class TestVoicedFraction:
     def test_sine_is_voiced(self):
-        sr = 8000
-        t = np.arange(3 * sr) / sr
-        sine = (0.5 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-        assert _voiced_fraction(sine, sr) > 0.8
+        assert _voiced_fraction(_golden_signal('sine_220'), GOLDEN_SR) > 0.8
 
     def test_noise_is_unvoiced(self):
-        sr = 8000
-        noise = (np.random.default_rng(0).standard_normal(3 * sr) * 0.1).astype(np.float32)
-        assert _voiced_fraction(noise, sr) < 0.2
+        assert _voiced_fraction(_golden_signal('noise'), GOLDEN_SR) < 0.2
 
     def test_empty_audio(self):
         assert _voiced_fraction(np.zeros(0, dtype=np.float32), 8000) == 0.0
+
+    @pytest.mark.parametrize('name', sorted(CALIBRATION_GOLDEN))
+    def test_matches_calibration_golden(self, name):
+        voiced, frames = CALIBRATION_GOLDEN[name]
+        vf = _voiced_fraction(_golden_signal(name), GOLDEN_SR)
+        assert vf == pytest.approx(voiced / frames, abs=1e-9)
+
+    def test_independent_of_installed_librosa_pyin(self, monkeypatch):
+        # The calibrated gates must not move with the installed librosa's pyin.
+        import librosa
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("_voiced_fraction must not call librosa.pyin")
+
+        monkeypatch.setattr(librosa, 'pyin', forbidden)
+        for name, (voiced, frames) in CALIBRATION_GOLDEN.items():
+            vf = _voiced_fraction(_golden_signal(name), GOLDEN_SR)
+            assert vf == pytest.approx(voiced / frames, abs=1e-9), name
+
+    def test_measures_at_most_max_s(self, monkeypatch):
+        import auto_voice.inference.pyin_calibrated as pc
+
+        seen = {}
+
+        def fake(y, *, fmin, fmax, sr):
+            seen['len'] = len(y)
+            seen['band'] = (fmin, fmax)
+            return np.array([True, False, True, True])
+
+        monkeypatch.setattr(pc, 'pyin_voiced_flags', fake)
+        audio = np.zeros(30 * 1000, dtype=np.float32)
+        assert _voiced_fraction(audio, 1000, max_s=20.0) == pytest.approx(0.75)
+        assert seen == {'len': 20 * 1000, 'band': (80, 1000)}
+
+    def test_multichannel_input_raises(self):
+        with pytest.raises(ValueError, match='mono'):
+            _voiced_fraction(np.zeros((2, 8000), dtype=np.float32), 8000)
+
+
+class TestPyinCalibrated:
+    """The vendored librosa-0.10.2 pyin voicing decode behind _voiced_fraction."""
+
+    def test_flags_shape_and_dtype(self):
+        from auto_voice.inference.pyin_calibrated import pyin_voiced_flags
+
+        flags = pyin_voiced_flags(_mixed_signal(), fmin=80, fmax=1000, sr=GOLDEN_SR)
+        assert flags.dtype == np.bool_
+        assert flags.shape == (94,)  # 1 + 48000 // 512 centered frames
+        assert int(flags.sum()) == 66
+
+    @pytest.mark.skipif(
+        _librosa_minor() >= (0, 11),
+        reason='frame-exact parity is defined only against librosa < 0.11 pyin',
+    )
+    @pytest.mark.parametrize('name', sorted(CALIBRATION_GOLDEN))
+    def test_matches_installed_pre_011_librosa_pyin(self, name):
+        import librosa
+
+        from auto_voice.inference.pyin_calibrated import pyin_voiced_flags
+
+        x = _golden_signal(name)
+        _, expected, _ = librosa.pyin(x, fmin=80, fmax=1000, sr=GOLDEN_SR)
+        np.testing.assert_array_equal(
+            pyin_voiced_flags(x, fmin=80, fmax=1000, sr=GOLDEN_SR), expected)
+
+    def test_rejects_multichannel(self):
+        from auto_voice.inference.pyin_calibrated import pyin_voiced_flags
+
+        with pytest.raises(ValueError, match='mono'):
+            pyin_voiced_flags(np.zeros((2, 8000), dtype=np.float32), fmin=80, fmax=1000, sr=8000)
+
+    def test_rejects_non_finite(self):
+        from auto_voice.inference.pyin_calibrated import pyin_voiced_flags
+
+        audio = np.zeros(8000, dtype=np.float32)
+        audio[100] = np.nan
+        with pytest.raises(ValueError, match='non-finite'):
+            pyin_voiced_flags(audio, fmin=80, fmax=1000, sr=8000)
+
+    def test_rejects_fmax_above_nyquist(self):
+        from auto_voice.inference.pyin_calibrated import pyin_voiced_flags
+
+        with pytest.raises(ValueError, match='Nyquist'):
+            pyin_voiced_flags(np.zeros(8000, dtype=np.float32), fmin=80, fmax=5000, sr=8000)
 
 
 class TestSelectSpeakerSpans:
