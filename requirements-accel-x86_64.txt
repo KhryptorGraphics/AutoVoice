@@ -12,6 +12,8 @@
 # (Replaces CPU `onnxruntime`; both provide the same module, so the setup script
 # uninstalls the CPU one first.)
 onnx>=1.17
+# torch>=2.9's torch.onnx.export defaults to the dynamo exporter, which needs onnxscript.
+onnxscript>=0.5
 onnxruntime-gpu[cuda,cudnn]==1.32.0
 
 # TensorRT: 10.15 is the line torch-tensorrt 2.11 is built against (>=10.15.1,<10.16).
