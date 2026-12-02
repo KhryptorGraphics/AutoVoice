@@ -165,6 +165,7 @@ jobs:
             --bundle quality_seedvc=reports/benchmarks/ci-bundles/quality_seedvc.json \
             --bundle realtime=reports/benchmarks/ci-bundles/realtime.json \
             --bundle hq_svc=reports/benchmarks/ci-bundles/hq_svc.json \
+            --target-hardware "CI synthetic bundles (no GPU)" \
             --output-dir reports/benchmarks/latest
 
       - name: Validate benchmark dashboard artifacts

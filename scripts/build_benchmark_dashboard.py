@@ -13,7 +13,12 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from auto_voice.evaluation.benchmark_reporting import load_benchmark_bundle, write_benchmark_dashboard
+from auto_voice.evaluation.benchmark_reporting import (
+    TARGET_HARDWARE_ENV_VAR,
+    load_benchmark_bundle,
+    resolve_target_hardware,
+    write_benchmark_dashboard,
+)
 
 
 def _parse_bundle_arg(raw: str) -> tuple[str, Path]:
@@ -103,13 +108,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--canonical-offline", default="quality_seedvc")
     parser.add_argument("--canonical-live", default="realtime")
-    parser.add_argument("--target-hardware", default="NVIDIA Thor")
+    parser.add_argument(
+        "--target-hardware",
+        default=None,
+        help=(
+            "Hardware label recorded in the dashboard and release evidence. Default: "
+            f"${TARGET_HARDWARE_ENV_VAR}, else 'NVIDIA Thor' on aarch64 (Jetson Thor), "
+            "else the host GPU name from nvidia-smi/torch.cuda; fails if none is found."
+        ),
+    )
     parser.add_argument("--fixture-tier", default="quality")
     parser.add_argument("--fixture-suite", default="comprehensive-pipeline-benchmark")
     args = parser.parse_args(argv)
 
     if not args.bundle and not args.comprehensive_report:
         raise SystemExit("At least one --bundle PIPELINE=PATH or --comprehensive-report PATH is required")
+    try:
+        target_hardware = resolve_target_hardware(args.target_hardware)
+    except (RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
 
     bundles = {}
     for pipeline_name, path in args.bundle:
@@ -130,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output_dir,
         canonical_offline=args.canonical_offline,
         canonical_live=args.canonical_live,
-        target_hardware=args.target_hardware,
+        target_hardware=target_hardware,
     )
     print(json.dumps({
         "dashboard_path": result["dashboard_path"],

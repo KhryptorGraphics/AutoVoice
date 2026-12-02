@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -88,6 +89,24 @@ def _run_step(name: str, command: list[str], *, log_dir: Path, env: dict[str, st
     }
 
 
+def _real_benchmark_archive_dir(completion_matrix: dict[str, Any]) -> Path | None:
+    """Return the matrix's real benchmark evidence folder; None for smoke runs.
+
+    Smoke runs publish only ``smoke_benchmark_archive_dir`` (a separate ``-smoke`` folder),
+    so release evidence is never read from synthetic smoke output.
+    """
+    artifacts = completion_matrix.get("artifacts", {}) or {}
+    if artifacts.get("benchmark_evidence") != "real":
+        return None
+    raw = artifacts.get("benchmark_archive_dir")
+    return Path(raw) if raw else None
+
+
+def _default_require_jetson() -> bool:
+    """Require a Jetson host by default only on aarch64 (Jetson Thor); x86_64 CUDA hosts opt in."""
+    return platform.machine().lower() in {"aarch64", "arm64"}
+
+
 def _boolean_flags(args: argparse.Namespace) -> list[str]:
     flags: list[str] = []
     for attr, name in (
@@ -121,7 +140,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--production-smoke-timeout-seconds", type=int, default=1800)
     parser.add_argument("--artist-song", type=Path, default=PROJECT_ROOT / "tests/quality_samples/conor_maynard_pillowtalk.wav")
     parser.add_argument("--user-vocals", type=Path, action="append", default=None)
-    parser.add_argument("--require-jetson", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--require-jetson",
+        action=argparse.BooleanOptionalAction,
+        default=_default_require_jetson(),
+        help="Require /etc/nv_tegra_release. Default: required on aarch64, not on x86_64.",
+    )
     parser.add_argument("--require-docker", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--require-gitnexus", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--require-hosted-probes", action=argparse.BooleanOptionalAction, default=True)
@@ -288,9 +312,8 @@ def main(argv: list[str] | None = None) -> int:
 
         benchmark_archive_dir = None
         if completion_matrix:
-            benchmark_archive_dir_raw = completion_matrix.get("artifacts", {}).get("benchmark_archive_dir")
-            if benchmark_archive_dir_raw:
-                benchmark_archive_dir = Path(benchmark_archive_dir_raw)
+            benchmark_archive_dir = _real_benchmark_archive_dir(completion_matrix)
+            if benchmark_archive_dir is not None:
                 for name in ("benchmark_dashboard.json", "release_evidence.json", "benchmark_dashboard.md"):
                     copied = _copy_if_exists(benchmark_archive_dir / name, run_dir / "benchmarks" / name)
                     if copied:

@@ -25,6 +25,11 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from auto_voice.utils.release_evidence_policy import (  # noqa: E402  (needs SRC_DIR on sys.path)
+    SMOKE_ARCHIVE_SUFFIX,
+    SYNTHETIC_SMOKE_TARGET_HARDWARE,
+)
+
 
 PRIORITY_SKIP_FILES = (
     "tests/test_voice_profile_training_e2e.py",
@@ -429,7 +434,16 @@ def run_benchmark_evidence(report_dir: Path, *, timeout: int, dashboard_dir: Pat
 
     build = _run_command(
         "benchmark-dashboard-build",
-        [sys.executable, "scripts/build_benchmark_dashboard.py", *bundle_args, "--output-dir", str(dashboard_dir)],
+        [
+            sys.executable,
+            "scripts/build_benchmark_dashboard.py",
+            *bundle_args,
+            # Synthetic numbers, not measurements: never label them with the host GPU.
+            "--target-hardware",
+            SYNTHETIC_SMOKE_TARGET_HARDWARE,
+            "--output-dir",
+            str(dashboard_dir),
+        ],
         report_dir=report_dir,
         timeout=timeout,
     )
@@ -800,7 +814,10 @@ def build_matrix(args: argparse.Namespace) -> dict[str, Any]:
     platform_report_dir.mkdir(parents=True, exist_ok=True)
     tensorrt_parity_report = _resolve_repo_path(args.tensorrt_parity_report)
     tensorrt_parity_report.parent.mkdir(parents=True, exist_ok=True)
-    benchmark_archive_dir = _benchmark_archive_dir(report_dir)
+    # Smoke runs (no --benchmark-report) get their own archive folder so they can never
+    # overwrite real benchmark evidence for the same date and commit.
+    smoke_benchmark_evidence = not args.benchmark_report
+    benchmark_archive_dir = _benchmark_archive_dir(report_dir, smoke=smoke_benchmark_evidence)
 
     lanes: list[LaneResult] = []
     if args.refresh_gitnexus:
@@ -959,7 +976,15 @@ def build_matrix(args: argparse.Namespace) -> dict[str, Any]:
         "artifacts": {
             "report_dir": str(report_dir),
             "platform_report_dir": str(platform_report_dir),
-            "benchmark_archive_dir": str(benchmark_archive_dir),
+            "benchmark_evidence": "smoke" if smoke_benchmark_evidence else "real",
+            # Only real (--benchmark-report) evidence is published here; release tooling such
+            # as run_full_hardware_rc.py reads release evidence from this key alone.
+            "benchmark_archive_dir": (
+                None if smoke_benchmark_evidence else str(benchmark_archive_dir)
+            ),
+            "smoke_benchmark_archive_dir": (
+                str(benchmark_archive_dir) if smoke_benchmark_evidence else None
+            ),
             "benchmark_latest_dir": str(PROJECT_ROOT / "reports" / "benchmarks" / "latest"),
             "tensorrt_parity_report": str(tensorrt_parity_report),
         },
@@ -977,10 +1002,12 @@ def _git_sha() -> str | None:
         return None
 
 
-def _benchmark_archive_dir(report_dir: Path) -> Path:
+def _benchmark_archive_dir(report_dir: Path, *, smoke: bool) -> Path:
+    """reports/benchmarks/<date>-<sha> for real evidence, <date>-<sha>-smoke for smoke runs."""
     git_sha = (_git_sha() or "unknown")[:12]
     date_stamp = _now().strftime("%Y%m%d")
-    archive_dir = PROJECT_ROOT / "reports" / "benchmarks" / f"{date_stamp}-{git_sha}"
+    suffix = SMOKE_ARCHIVE_SUFFIX if smoke else ""
+    archive_dir = PROJECT_ROOT / "reports" / "benchmarks" / f"{date_stamp}-{git_sha}{suffix}"
     report_dir.mkdir(parents=True, exist_ok=True)
     return archive_dir
 

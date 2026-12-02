@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,13 @@ from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_AARCH64_MACHINES = {"aarch64", "arm64"}
+_PROBE_TIMEOUT_SECONDS = 20
+# Streaming telemetry probes run until this timeout and pass when they produced output.
+_STREAMING_PROBE_TIMEOUT_SECONDS = 3
+NVIDIA_SMI_TELEMETRY_FIELDS = (
+    "timestamp,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.sm"
+)
 
 
 def _tail_output(value: Any) -> str:
@@ -78,6 +86,37 @@ def _short_sha(sha: str) -> str:
     return sha[:12]
 
 
+def _is_jetson_platform(machine: str | None = None) -> bool:
+    """aarch64 hosts are Jetson Thor; x86_64 hosts are discrete NVIDIA GPUs."""
+    return (machine or platform.machine()).lower() in _AARCH64_MACHINES
+
+
+def _hardware_probes(machine: str | None = None) -> list[tuple[str, list[str], bool]]:
+    """Return ``(name, command, streaming)`` hardware preflight probes for the host.
+
+    Jetson Thor samples GPU/memory telemetry with ``tegrastats``; x86_64 has no
+    tegrastats, so it samples the equivalent telemetry with ``nvidia-smi --query-gpu``.
+    """
+    if _is_jetson_platform(machine):
+        telemetry = ("tegrastats", ["tegrastats", "--interval", "1000"])
+    else:
+        telemetry = (
+            "nvidia-smi-telemetry",
+            [
+                "nvidia-smi",
+                f"--query-gpu={NVIDIA_SMI_TELEMETRY_FIELDS}",
+                "--format=csv,noheader",
+                "-lms",
+                "1000",
+            ],
+        )
+    return [
+        ("docker", ["docker", "version", "--format", "{{.Server.Version}}"], False),
+        ("nvidia-smi", ["nvidia-smi", "-L"], False),
+        (telemetry[0], telemetry[1], True),
+    ]
+
+
 def _preflight() -> tuple[list[dict[str, Any]], list[str]]:
     checks: list[dict[str, Any]] = []
     blockers: list[str] = []
@@ -89,11 +128,7 @@ def _preflight() -> tuple[list[dict[str, Any]], list[str]]:
     elif not git_status["ok"]:
         blockers.append("could not inspect git status")
 
-    for name, command in {
-        "docker": ["docker", "version", "--format", "{{.Server.Version}}"],
-        "nvidia-smi": ["nvidia-smi", "-L"],
-        "tegrastats": ["tegrastats", "--interval", "1000"],
-    }.items():
+    for name, command, streaming in _hardware_probes():
         available = shutil.which(command[0]) is not None
         if not available:
             check = {
@@ -106,10 +141,10 @@ def _preflight() -> tuple[list[dict[str, Any]], list[str]]:
                 "duration_seconds": 0,
             }
         else:
-            timeout = 3 if name == "tegrastats" else 20
+            timeout = _STREAMING_PROBE_TIMEOUT_SECONDS if streaming else _PROBE_TIMEOUT_SECONDS
             check = {
                 "name": name,
-                **_run(command, timeout=timeout, timeout_ok_when_output=(name == "tegrastats")),
+                **_run(command, timeout=timeout, timeout_ok_when_output=streaming),
             }
         checks.append(check)
         if not check["ok"]:
@@ -192,7 +227,10 @@ def main() -> int:
         lanes.extend(lane_results)
         blockers.extend(lane_blockers)
     elif not args.execute:
-        blockers.append("hardware validation lanes were not executed; rerun with --execute on Jetson")
+        host = "Jetson" if _is_jetson_platform() else "the CUDA host"
+        blockers.append(
+            f"hardware validation lanes were not executed; rerun with --execute on {host}"
+        )
 
     ready = not blockers and bool(lanes)
     decision = {

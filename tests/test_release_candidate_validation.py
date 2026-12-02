@@ -39,7 +39,13 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
 
-def _seed_evidence_files(evidence_dir: Path) -> None:
+def _seed_evidence_files(
+    evidence_dir: Path,
+    *,
+    fixture_tiers: list[str] | None = None,
+    target_hardware: str = "NVIDIA Thor",
+) -> None:
+    """Seed release-grade evidence by default (quality tier, real hardware label)."""
     evidence_dir.mkdir(parents=True, exist_ok=True)
     generated_at = datetime.now(timezone.utc).isoformat()
     provenance = {
@@ -57,7 +63,7 @@ def _seed_evidence_files(evidence_dir: Path) -> None:
     dashboard = {
         "generated_at": generated_at,
         "provenance": provenance,
-        "target_hardware": "NVIDIA Thor",
+        "target_hardware": target_hardware,
         "canonical_pipelines": {"offline": "quality_seedvc", "live": "realtime"},
         "pipelines": {
             "quality_seedvc": {"summary": {}, "sample_count": 1},
@@ -69,12 +75,13 @@ def _seed_evidence_files(evidence_dir: Path) -> None:
     release_evidence = {
         "generated_at": generated_at,
         "provenance": provenance,
-        "target_hardware": "NVIDIA Thor",
+        "target_hardware": target_hardware,
         "health_url": "/api/v1/health",
         "canonical_pipelines": {"offline": "quality_seedvc", "live": "realtime"},
         "pipeline_count": 2,
         "comparison_count": 0,
         "promotable_candidates": [],
+        "fixture_tiers": ["quality"] if fixture_tiers is None else fixture_tiers,
         "quality_gate_passed": True,
         "quality_failures": [],
     }
@@ -309,3 +316,143 @@ def test_validate_release_candidate_rejects_failing_quality_gate(tmp_path: Path)
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _run_validator_against(
+    tmp_path: Path, evidence_dir: Path
+) -> tuple[subprocess.CompletedProcess, dict]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = os.environ.copy()
+        pythonpath = str(PROJECT_ROOT / "src")
+        if env.get("PYTHONPATH"):
+            pythonpath = f"{pythonpath}{os.pathsep}{env['PYTHONPATH']}"
+        env["PYTHONPATH"] = pythonpath
+        result = subprocess.run(
+            [
+                sys.executable,
+                "scripts/validate_release_candidate.py",
+                "--base-url",
+                f"http://127.0.0.1:{server.server_port}",
+                "--skip-compose",
+                "--report-dir",
+                str(tmp_path / "reports"),
+                "--evidence-dir",
+                str(evidence_dir),
+            ],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    report = json.loads(Path(result.stdout.strip()).read_text(encoding="utf-8"))
+    return result, report
+
+
+def test_validate_release_candidate_accepts_real_tier_evidence(tmp_path: Path):
+    evidence_dir = tmp_path / "evidence"
+    _seed_evidence_files(evidence_dir, fixture_tiers=["quality", "smoke"])
+
+    result, report = _run_validator_against(tmp_path, evidence_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert report["evidence_files"]["ok"] is True
+    assert report["evidence_files"]["error"] is None
+    assert report["evidence_files"]["fixture_tiers"] == ["quality", "smoke"]
+    assert report["evidence_files"]["target_hardware"] == "NVIDIA Thor"
+
+
+def test_validate_release_candidate_rejects_smoke_only_fixture_tiers(tmp_path: Path):
+    evidence_dir = tmp_path / "evidence"
+    _seed_evidence_files(evidence_dir, fixture_tiers=["smoke"])
+
+    result, report = _run_validator_against(tmp_path, evidence_dir)
+
+    assert result.returncode == 1
+    error = report["evidence_files"]["error"]
+    assert error.startswith("benchmark evidence is not release-grade: ")
+    assert "requires quality or full fixture tiers" in error
+    assert report["evidence_files"]["ok"] is False
+
+
+def test_validate_release_candidate_rejects_evidence_without_fixture_tiers(tmp_path: Path):
+    evidence_dir = tmp_path / "evidence"
+    _seed_evidence_files(evidence_dir, fixture_tiers=[])
+
+    result, report = _run_validator_against(tmp_path, evidence_dir)
+
+    assert result.returncode == 1
+    assert "requires quality or full fixture tiers" in report["evidence_files"]["error"]
+
+
+def test_validate_release_candidate_rejects_synthetic_smoke_label(tmp_path: Path):
+    from auto_voice.utils.release_evidence_policy import SYNTHETIC_SMOKE_TARGET_HARDWARE
+
+    evidence_dir = tmp_path / "evidence"
+    # Even with a quality tier, the synthetic smoke label alone disqualifies the evidence.
+    _seed_evidence_files(
+        evidence_dir,
+        fixture_tiers=["quality"],
+        target_hardware=SYNTHETIC_SMOKE_TARGET_HARDWARE,
+    )
+
+    result, report = _run_validator_against(tmp_path, evidence_dir)
+
+    assert result.returncode == 1
+    error = report["evidence_files"]["error"]
+    assert "synthetic smoke output" in error
+    assert "requires quality or full fixture tiers" not in error
+
+
+def test_validate_release_candidate_rejects_completion_matrix_smoke_output(
+    tmp_path: Path, monkeypatch
+):
+    """Dashboards built exactly as the completion-matrix smoke lane builds them are rejected."""
+    import importlib.util
+
+    def _load(relative: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, PROJECT_ROOT / relative)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)  # dataclasses need the module registered
+        spec.loader.exec_module(module)
+        return module
+
+    matrix = _load("scripts/run_completion_matrix.py", "run_completion_matrix")
+    validator = _load("scripts/validate_release_candidate.py", "validate_release_candidate")
+
+    bundle_args: list[str] = []
+    for pipeline, path in matrix.generate_smoke_benchmark_bundles(tmp_path / "bundles").items():
+        bundle_args.extend(["--bundle", f"{pipeline}={path}"])
+    evidence_dir = tmp_path / "smoke-evidence"
+    build = subprocess.run(
+        [
+            sys.executable,
+            "scripts/build_benchmark_dashboard.py",
+            *bundle_args,
+            "--target-hardware",
+            matrix.SYNTHETIC_SMOKE_TARGET_HARDWARE,
+            "--output-dir",
+            str(evidence_dir),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert build.returncode == 0, build.stderr
+
+    report = validator._validate_evidence_payloads(
+        evidence_dir / "benchmark_dashboard.json",
+        evidence_dir / "release_evidence.json",
+        expected_git_sha=None,
+    )
+
+    assert report["ok"] is False
+    assert report["fixture_tiers"] == ["smoke"]
+    assert "requires quality or full fixture tiers" in report["error"]
+    assert "synthetic smoke output" in report["error"]

@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from auto_voice.utils.release_evidence_policy import release_grade_errors
 from auto_voice.utils.repo_boundary_audit import run_repo_boundary_audit
 
 
@@ -173,6 +174,12 @@ def _validate_evidence_payloads(
         return report
     if release_evidence.get("comparison_count") != len(comparisons):
         report["error"] = "release evidence comparison_count does not match dashboard"
+        return report
+    report["fixture_tiers"] = release_evidence.get("fixture_tiers")
+    report["target_hardware"] = release_evidence.get("target_hardware")
+    not_release_grade = release_grade_errors(release_evidence, dashboard)
+    if not_release_grade:
+        report["error"] = "benchmark evidence is not release-grade: " + "; ".join(not_release_grade)
         return report
     if release_evidence.get("quality_gate_passed") is not True:
         report["error"] = f"release evidence quality gate failed: {release_evidence.get('quality_failures')!r}"

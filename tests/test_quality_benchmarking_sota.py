@@ -192,7 +192,7 @@ class TestBenchmarkRunner:
         from auto_voice.inference.sota_pipeline import SOTAConversionPipeline
 
         runner = BenchmarkRunner()
-        pipeline = SOTAConversionPipeline()
+        pipeline = SOTAConversionPipeline(allow_untrained=True)
 
         # Create synthetic sample
         source_audio = torch.sin(torch.linspace(0, 10 * np.pi, 24000))
@@ -257,7 +257,7 @@ class TestPerformanceProfiler:
         from auto_voice.inference.sota_pipeline import SOTAConversionPipeline
 
         profiler = PerformanceProfiler()
-        pipeline = SOTAConversionPipeline()
+        pipeline = SOTAConversionPipeline(allow_untrained=True)
 
         audio = torch.sin(torch.linspace(0, 10 * np.pi, 24000))
         speaker = torch.randn(256)
@@ -292,6 +292,11 @@ class TestPerformanceProfiler:
         assert 'max' in report['inference_ms']
 
 
+# Explicit label: these tests check metric targets, not host GPU detection, so they
+# must not fail closed on GPU-less hosts.
+UNIT_TEST_TARGET_HARDWARE = "unit-test (no hardware)"
+
+
 class TestQualityTargets:
     """Tests for quality target validation."""
 
@@ -302,7 +307,7 @@ class TestQualityTargets:
         dashboard = build_benchmark_dashboard({
             "quality_seedvc": {"summary": {"sample_count": 1, "mcd_mean": 4.2}},
             "realtime": {"summary": {"sample_count": 1, "mcd_mean": 4.5}},
-        })
+        }, target_hardware=UNIT_TEST_TARGET_HARDWARE)
         assert dashboard["pipelines"]["quality_seedvc"]["summary"]["mcd_mean"]["target_status"] == "pass"
 
     def test_f0_rmse_target(self):
@@ -312,7 +317,7 @@ class TestQualityTargets:
         dashboard = build_benchmark_dashboard({
             "quality_seedvc": {"summary": {"sample_count": 1, "f0_rmse_mean": 15.0}},
             "realtime": {"summary": {"sample_count": 1, "f0_rmse_mean": 18.0}},
-        })
+        }, target_hardware=UNIT_TEST_TARGET_HARDWARE)
         assert dashboard["pipelines"]["quality_seedvc"]["summary"]["f0_rmse_mean"]["target_status"] == "pass"
 
     def test_speaker_similarity_target(self):
@@ -322,7 +327,7 @@ class TestQualityTargets:
         dashboard = build_benchmark_dashboard({
             "quality_seedvc": {"summary": {"sample_count": 1, "speaker_similarity_mean": 0.88}},
             "realtime": {"summary": {"sample_count": 1, "speaker_similarity_mean": 0.87}},
-        })
+        }, target_hardware=UNIT_TEST_TARGET_HARDWARE)
         assert (
             dashboard["pipelines"]["quality_seedvc"]["summary"]["speaker_similarity_mean"]["target_status"]
             == "pass"

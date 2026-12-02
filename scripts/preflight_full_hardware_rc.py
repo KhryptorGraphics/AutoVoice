@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -171,6 +172,11 @@ def _jetson_check(*, required: bool) -> dict[str, Any]:
     return {"ok": (detected or not required), "required": required, "jetson_detected": detected}
 
 
+def _default_require_jetson() -> bool:
+    """Require a Jetson host by default only on aarch64 (Jetson Thor); x86_64 CUDA hosts opt in."""
+    return platform.machine().lower() in {"aarch64", "arm64"}
+
+
 def _command_check(command: str, *, required: bool) -> dict[str, Any]:
     resolved = shutil.which(command)
     return {"ok": bool(resolved or not required), "required": required, "command": command, "path": resolved}
@@ -188,7 +194,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--benchmark-report", type=Path, default=None)
     parser.add_argument("--artist-song", type=Path, default=DEFAULT_ARTIST_SONG)
     parser.add_argument("--user-vocals", type=Path, action="append", default=None)
-    parser.add_argument("--require-jetson", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--require-jetson",
+        action=argparse.BooleanOptionalAction,
+        default=_default_require_jetson(),
+        help="Require /etc/nv_tegra_release. Default: required on aarch64, not on x86_64.",
+    )
     parser.add_argument("--require-docker", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--require-hosted-probes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--require-tensorrt-suite", action=argparse.BooleanOptionalAction, default=True)

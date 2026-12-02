@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request, send_file
+
+from ..utils.dependency_verification import resolve_expected_env_name
 
 
 def _root():
@@ -229,10 +232,13 @@ def local_production_readiness():
         {'id': 'backup_path', 'label': 'Backup path writable', 'ok': backup_dir.exists() or os.access(str(data_dir), os.W_OK)},
         {'id': 'release_evidence', 'label': 'Release evidence freshness reviewed', 'ok': True},
     ]
+    # Per-architecture env (autovoice-thor on aarch64, autovoice-x86 on x86_64),
+    # overridable with AUTOVOICE_ENV_NAME.
+    conda_run = f"conda run -n {shlex.quote(resolve_expected_env_name())} python"
     commands = {
         'refresh_gitnexus': 'npx gitnexus analyze',
-        'local_completion_matrix': 'conda run -n autovoice-thor python scripts/run_completion_matrix.py --output-dir reports/completion/latest --frontend --real-audio --refresh-gitnexus',
-        'hardware_release_evidence': 'conda run -n autovoice-thor python scripts/run_hardware_release_evidence.py --output-dir reports/hardware/latest --execute',
+        'local_completion_matrix': f'{conda_run} scripts/run_completion_matrix.py --output-dir reports/completion/latest --frontend --real-audio --refresh-gitnexus',
+        'hardware_release_evidence': f'{conda_run} scripts/run_hardware_release_evidence.py --output-dir reports/hardware/latest --execute',
     }
     return jsonify({
         'ready': all(check['ok'] for check in checks),

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import platform
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 HIGHER_IS_BETTER = {
@@ -32,6 +38,12 @@ DEFAULT_TARGETS = {
 }
 REPORT_SCHEMA_VERSION = 1
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# Label recorded on aarch64 hosts (Jetson Thor, the primary platform); unchanged from
+# the historical hardcoded default so Thor evidence stays comparable.
+JETSON_THOR_TARGET_HARDWARE = "NVIDIA Thor"
+TARGET_HARDWARE_ENV_VAR = "AUTOVOICE_TARGET_HARDWARE"
+_AARCH64_MACHINES = {"aarch64", "arm64"}
+_NVIDIA_SMI_TIMEOUT_SECONDS = 15
 
 
 def load_benchmark_bundle(path: str | Path) -> Dict[str, Any]:
@@ -58,6 +70,89 @@ def _comparison_status(metric: str, candidate: float, canonical: float) -> bool:
     if metric in LOWER_IS_BETTER:
         return candidate <= canonical
     return False
+
+
+def _gpu_names_from_nvidia_smi() -> list[str] | None:
+    """Return the GPU names nvidia-smi reports, or None when it cannot answer."""
+    executable = shutil.which("nvidia-smi")
+    if executable is None:
+        return None
+    try:
+        result = subprocess.run(
+            [executable, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("nvidia-smi GPU name query failed: %s", exc)
+        return None
+    if result.returncode != 0:
+        logger.warning(
+            "nvidia-smi GPU name query exited %s: %s",
+            result.returncode,
+            (result.stderr or "").strip(),
+        )
+        return None
+    names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return names or None
+
+
+def _gpu_names_from_torch() -> list[str] | None:
+    """Return the CUDA device names torch sees, or None without a CUDA-enabled torch.
+
+    Only consulted when nvidia-smi cannot answer: querying device names creates a
+    CUDA context in the calling process.
+    """
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
+
+
+def detect_host_gpu_name() -> str:
+    """Return the host's GPU model name; raise RuntimeError when it is not unambiguous."""
+    names = _gpu_names_from_nvidia_smi() or _gpu_names_from_torch()
+    if not names:
+        raise RuntimeError(
+            "Could not determine the benchmark target hardware: no NVIDIA GPU was "
+            "reported by nvidia-smi or torch.cuda. Pass --target-hardware (CLI) or "
+            f"target_hardware=... (API), or set {TARGET_HARDWARE_ENV_VAR}."
+        )
+    distinct = sorted(set(names))
+    if len(distinct) > 1:
+        raise RuntimeError(
+            "Could not determine the benchmark target hardware: the host has multiple "
+            f"GPU models ({', '.join(distinct)}). Pass --target-hardware (CLI) or "
+            f"target_hardware=... (API), or set {TARGET_HARDWARE_ENV_VAR}."
+        )
+    return distinct[0]
+
+
+def resolve_target_hardware(target_hardware: str | None = None) -> str:
+    """Resolve the hardware label recorded in benchmark dashboards and release evidence.
+
+    Precedence: an explicit non-blank ``target_hardware``; then the
+    ``AUTOVOICE_TARGET_HARDWARE`` environment variable; then ``"NVIDIA Thor"`` on
+    aarch64 (Jetson Thor); then the host GPU name from nvidia-smi (torch.cuda when
+    nvidia-smi is unavailable). Raises RuntimeError instead of guessing a label.
+    """
+    if target_hardware is not None:
+        if not target_hardware.strip():
+            raise ValueError("target_hardware must be a non-empty label")
+        return target_hardware
+    env_label = os.environ.get(TARGET_HARDWARE_ENV_VAR, "").strip()
+    if env_label:
+        return env_label
+    if platform.machine().lower() in _AARCH64_MACHINES:
+        return JETSON_THOR_TARGET_HARDWARE
+    detected = detect_host_gpu_name()
+    logger.info("Benchmark target hardware detected from host GPU: %s", detected)
+    return detected
 
 
 def _resolve_git_sha() -> str | None:
@@ -97,9 +192,14 @@ def build_benchmark_dashboard(
     *,
     canonical_offline: str = "quality_seedvc",
     canonical_live: str = "realtime",
-    target_hardware: str = "NVIDIA Thor",
+    target_hardware: str | None = None,
 ) -> Dict[str, Any]:
-    """Build a publishable benchmark dashboard from per-pipeline bundles."""
+    """Build a publishable benchmark dashboard from per-pipeline bundles.
+
+    ``target_hardware=None`` resolves the label via :func:`resolve_target_hardware`,
+    which raises RuntimeError rather than mislabeling when the host GPU is unknown.
+    """
+    resolved_target_hardware = resolve_target_hardware(target_hardware)
     generated_at = datetime.now(timezone.utc).isoformat()
     pipelines: Dict[str, Any] = {}
 
@@ -168,7 +268,7 @@ def build_benchmark_dashboard(
             bundles,
             generator="auto_voice.evaluation.benchmark_reporting.build_benchmark_dashboard",
         ),
-        "target_hardware": target_hardware,
+        "target_hardware": resolved_target_hardware,
         "canonical_pipelines": {
             "offline": canonical_offline,
             "live": canonical_live,
@@ -234,9 +334,14 @@ def write_benchmark_dashboard(
     *,
     canonical_offline: str = "quality_seedvc",
     canonical_live: str = "realtime",
-    target_hardware: str = "NVIDIA Thor",
+    target_hardware: str | None = None,
 ) -> Dict[str, Any]:
-    """Write dashboard and release-evidence artifacts."""
+    """Write dashboard and release-evidence artifacts.
+
+    ``target_hardware=None`` resolves the label via :func:`resolve_target_hardware`.
+    """
+    # Resolve before touching the filesystem so an unknown host writes nothing.
+    resolved_target_hardware = resolve_target_hardware(target_hardware)
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
@@ -244,7 +349,7 @@ def write_benchmark_dashboard(
         bundles,
         canonical_offline=canonical_offline,
         canonical_live=canonical_live,
-        target_hardware=target_hardware,
+        target_hardware=resolved_target_hardware,
     )
     release_evidence = build_release_evidence(dashboard)
 

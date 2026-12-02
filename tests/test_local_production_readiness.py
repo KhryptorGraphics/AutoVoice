@@ -144,3 +144,25 @@ def test_local_production_readiness_honors_apache_forwarded_https(local_client):
     payload = response.get_json()
     https_check = next(check for check in payload["checks"] if check["id"] == "https")
     assert https_check["ok"] is True
+
+
+def test_local_production_readiness_commands_use_platform_env_name(local_client, monkeypatch):
+    from auto_voice.utils.dependency_verification import default_env_name
+
+    monkeypatch.delenv("AUTOVOICE_ENV_NAME", raising=False)
+    response = local_client.get("/api/v1/readiness/local-production")
+
+    assert response.status_code == 200
+    commands = response.get_json()["commands"]
+    expected_prefix = f"conda run -n {default_env_name()} python scripts/"
+    assert commands["local_completion_matrix"].startswith(
+        expected_prefix + "run_completion_matrix.py "
+    )
+    assert commands["hardware_release_evidence"].startswith(
+        expected_prefix + "run_hardware_release_evidence.py "
+    )
+
+    monkeypatch.setenv("AUTOVOICE_ENV_NAME", "autovoice-custom")
+    overridden = local_client.get("/api/v1/readiness/local-production").get_json()["commands"]
+    for key in ("local_completion_matrix", "hardware_release_evidence"):
+        assert overridden[key].startswith("conda run -n autovoice-custom python ")

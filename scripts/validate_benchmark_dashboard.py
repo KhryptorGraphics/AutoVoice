@@ -7,7 +7,14 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from auto_voice.utils.release_evidence_policy import release_grade_errors  # noqa: E402
 
 
 def _load_json(path: Path) -> dict:
@@ -209,9 +216,9 @@ def main(argv: list[str] | None = None) -> int:
         errors.append(f"benchmark source bundles must not come from /tmp: {tmp_sources}")
 
     if args.release_grade:
-        tiers = set(str(name) for name in release_evidence.get("fixture_tiers", []))
-        if not tiers or tiers == {"smoke"} or "quality" not in tiers and "full" not in tiers:
-            errors.append("release-grade benchmark evidence requires quality or full fixture tiers")
+        # Shared with validate_release_candidate.py: quality/full tier required, and the
+        # synthetic smoke label from run_completion_matrix.py is never release evidence.
+        errors.extend(release_grade_errors(release_evidence, dashboard))
 
     report = {
         "suite_config": str(args.suite_config),
