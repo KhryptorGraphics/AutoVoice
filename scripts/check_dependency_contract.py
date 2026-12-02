@@ -52,11 +52,14 @@ def _resolve_refs(text: str, substitutions: dict[str, str]) -> str:
     return text
 
 
-def _extract_docker_from_references() -> dict[str, str]:
-    references: dict[str, str] = {}
-    dockerfile = _require("Dockerfile")
+def _dockerfile_stages(dockerfile: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ({lower-case stage alias: image}, {ARG name: default}) for a Dockerfile.
+
+    Image references have ARG defaults substituted; an unaliased stage maps to "".
+    """
+    lines = dockerfile.read_text(encoding="utf-8").splitlines()
     substitutions: dict[str, str] = {}
-    for raw_line in dockerfile.read_text(encoding="utf-8").splitlines():
+    for raw_line in lines:
         line = raw_line.strip()
         if not line.startswith("ARG "):
             continue
@@ -66,17 +69,34 @@ def _extract_docker_from_references() -> dict[str, str]:
         name, value = arg_expr.split("=", 1)
         substitutions[name] = value
 
-    for raw_line in dockerfile.read_text(encoding="utf-8").splitlines():
+    stages: dict[str, str] = {}
+    for raw_line in lines:
         stripped = raw_line.strip()
         match = re.match(r"^FROM\s+([^\s]+)(?:\s+AS\s+(\w+))?$", stripped, re.IGNORECASE)
         if not match:
             continue
-        image_expr = _resolve_refs(match.group(1), substitutions)
-        stage = match.group(2) or ""
-        if stage.lower() == "base":
-            references["backend_base"] = image_expr
-        elif stage.lower() == "frontend":
-            references["frontend_builder"] = image_expr
+        stages[(match.group(2) or "").lower()] = _resolve_refs(match.group(1), substitutions)
+    return stages, substitutions
+
+
+def _extract_x86_docker_references() -> dict[str, str]:
+    """Base and frontend-builder images of Dockerfile.x86 (x86_64 + RTX 50-series)."""
+    stages, _ = _dockerfile_stages(_require("Dockerfile.x86"))
+    references: dict[str, str] = {}
+    if "base" in stages:
+        references["backend_x86_base"] = stages["base"]
+    if "frontend" in stages:
+        references["frontend_builder"] = stages["frontend"]
+    return references
+
+
+def _extract_docker_from_references() -> dict[str, str]:
+    references: dict[str, str] = {}
+    stages, substitutions = _dockerfile_stages(_require("Dockerfile"))
+    if "base" in stages:
+        references["backend_base"] = stages["base"]
+    if "frontend" in stages:
+        references["frontend_builder"] = stages["frontend"]
 
     frontend = _require("frontend/Dockerfile.frontend")
     for raw_line in frontend.read_text(encoding="utf-8").splitlines():
@@ -263,6 +283,18 @@ def main() -> int:
     docker_contract = image_contract.get("dockerfiles", {})
     for key in ("backend_base", "frontend_builder", "frontend_runtime"):
         _check_image_reference(docker_contract.get(key, ""), docker_refs.get(key), key, errors, image_report)
+
+    # Dockerfile.x86 has its own backend base; its frontend stage must use the same
+    # pinned node image as the other frontend builds.
+    x86_refs = _extract_x86_docker_references()
+    x86_checks = (
+        ("backend_x86_base", "backend_x86_base"),
+        ("frontend_builder", "x86.frontend_builder"),
+    )
+    for key, label in x86_checks:
+        _check_image_reference(
+            docker_contract.get(key, ""), x86_refs.get(key), label, errors, image_report
+        )
 
     compose_contract = image_contract.get("compose", {})
     for service in ("prometheus", "grafana"):

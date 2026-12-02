@@ -1,0 +1,18 @@
+# Compatibility caps shared by every AutoVoice install that resolves dependencies.
+#
+# Used as a pip constraints file (-c) by:
+#   - Dockerfile (NGC base): next to its frozen copy of the base image's packages;
+#   - requirements-torch-x86_64-cu130.txt, via a `-c requirements-compat-caps.txt` line,
+#     so the x86 conda env and the svcfork/uvr side envs (all of which export that file
+#     as PIP_CONSTRAINT) get the same caps.
+# Only platform-neutral caps belong here: never torch pins, which differ per platform.
+#
+# The project code and the vendored Seed-VC (whose own requirements pin transformers
+# 4.46 / librosa 0.10 / huggingface-hub>=0.28) target these majors. Without the caps a
+# fresh resolve picks huggingface-hub 2.x (Seed-VC's BigVGAN from_pretrained breaks),
+# transformers 5.x and librosa 1.x (non-finite output on 1-sample pitch shift).
+huggingface-hub>=0.28,<1.0
+transformers>=4.46,<5
+librosa>=0.10,<1.0
+# torch 2.11 declares setuptools<82; pyworld still imports pkg_resources.
+setuptools<82

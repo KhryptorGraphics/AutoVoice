@@ -14,14 +14,5 @@
 torch==2.11.0
 torchaudio==2.11.0
 torchcodec==0.11.1
-# torch 2.11 declares setuptools<82; pyworld still imports pkg_resources.
-setuptools<82
-
-# API-compatibility caps. The project code and the vendored Seed-VC (whose own
-# requirements pin transformers 4.46 / librosa 0.10 / huggingface-hub>=0.28) target
-# these majors. Without the caps a fresh resolve picks huggingface-hub 2.x (BigVGAN
-# from_pretrained breaks), transformers 5.x and librosa 1.x (non-finite output on
-# 1-sample pitch shift).
-huggingface-hub>=0.28,<1.0
-transformers>=4.46,<5
-librosa>=0.10,<1.0
+# Platform-neutral compatibility caps (huggingface-hub, transformers, librosa, setuptools):
+-c requirements-compat-caps.txt

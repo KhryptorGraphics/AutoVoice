@@ -81,7 +81,7 @@ setup(
             'transformers>=4.30',
             'resemblyzer>=0.1.3',
             'demucs>=4.0',
-            'pynvml>=11.0',
+            'nvidia-ml-py>=12.0',
         ],
     },
     entry_points={

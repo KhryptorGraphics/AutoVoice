@@ -2,7 +2,9 @@ services:
   backend:
     build:
       context: .
-      dockerfile: Dockerfile
+      # Dockerfile = NGC base (Jetson Thor). AUTOVOICE_DOCKERFILE=Dockerfile.x86 builds
+      # the x86_64 + RTX 50-series image from requirements-x86_64.lock.txt.
+      dockerfile: ${AUTOVOICE_DOCKERFILE:-Dockerfile}
       target: production
     image: autovoice-backend:${AUTOVOICE_IMAGE_TAG:-local}
     restart: unless-stopped
@@ -33,6 +35,11 @@ services:
 
     volumes:
       - ${AUTOVOICE_PRETRAINED_DIR:-./models/pretrained}:/app/models/pretrained:ro
+      # Seed-VC (quality_seedvc) keeps its Hugging Face cache in ./checkpoints relative
+      # to the working directory (models/seed-vc/hf_utils.py), i.e. /app/checkpoints.
+      - ${AUTOVOICE_SEEDVC_CHECKPOINTS_DIR:-./checkpoints}:/app/checkpoints:ro
+      # Hugging Face and torch hub downloads made at first use (BigVGAN, Whisper, ...).
+      - autovoice-model-cache:/home/autovoice/.cache
       - autovoice-app-state:/app/data/app_state
       - autovoice-profiles:/app/data/voice_profiles
       - autovoice-samples:/app/data/samples
@@ -163,6 +170,8 @@ volumes:
     name: autovoice-swarm-memory
   autovoice-logs:
     name: autovoice-logs
+  autovoice-model-cache:
+    name: autovoice-model-cache
   prometheus-data:
     name: autovoice-prometheus-data
   grafana-data:

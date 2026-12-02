@@ -28,7 +28,9 @@ gdown>=5.2
 noisereduce>=2.0
 
 # GPU/System
-pynvml>=11.0
+# nvidia-ml-py provides the `pynvml` module; the `pynvml` distribution is a
+# deprecated shim whose 13.x releases warn on every `import torch`.
+nvidia-ml-py>=12.0
 psutil>=5.9
 
 # Config

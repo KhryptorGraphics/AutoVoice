@@ -5,7 +5,9 @@
 
 # Python
 __pycache__
+**/__pycache__
 *.py[cod]
+**/*.py[cod]
 *$py.class
 *.so
 .Python
@@ -113,6 +115,16 @@ docker-compose*.yml
 scripts/ralph/
 scripts/swarm_orchestrator.py
 scripts/launch_swarms.sh
+
+# Model weights: mounted at runtime by docker-compose.yaml, never baked into images.
+# The Seed-VC code in models/seed-vc is copied; its checkpoints are not. Seed-VC reads
+# its Hugging Face cache from ./checkpoints relative to the working directory (/app).
+checkpoints/
+models/seed-vc/checkpoints/
+models/pretrained/
+
+# Code-intelligence index
+.gitnexus/
 
 # Reports and outputs
 reports/

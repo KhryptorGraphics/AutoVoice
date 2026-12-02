@@ -1,0 +1,194 @@
+# AutoVoice image for x86_64 + NVIDIA RTX 50-series (Blackwell, sm_120).
+#
+# Reproduces the autovoice-x86 conda env verified on an RTX 5080 (see
+# docs/deployment-x86.md) instead of using NGC's torch: torch 2.11.0+cu130,
+# torchaudio 2.11.0, TensorRT 10.15, onnxruntime-gpu 1.32 and the model deps, all from
+# the committed pip lock requirements-x86_64.lock.txt, installed without re-resolving.
+# The CUDA user-space libraries (cuDNN, cuBLAS, NCCL, ...) come from that lock as pip
+# wheels, as on the verified host, so the base only needs the CUDA 13.0.2 runtime and
+# the NVIDIA container env. Needs a driver that supports CUDA 13.0 (R580+).
+#
+# Jetson Thor (aarch64) uses ./Dockerfile (NGC base). With compose:
+#   AUTOVOICE_DOCKERFILE=Dockerfile.x86 docker compose up --build
+#
+# Pinned digest: linux/amd64 manifest of nvidia/cuda:13.0.2-base-ubuntu24.04. The
+# 13.0.2-cudnn-runtime variant (amd64 sha256:4d242f206abc4b9588a6506cce2d88932cc879849395aae3785075179718cc49)
+# can be selected with --build-arg AUTOVOICE_X86_BASE_IMAGE=..., but it adds system
+# cuDNN 9.14 / NCCL 2.28.3 next to the lock's cuDNN 9.19 / NCCL 2.28.9 wheels and puts
+# /usr/local/cuda/lib64 on LD_LIBRARY_PATH. Changing the default also means updating
+# images.dockerfiles.backend_x86_base in requirements.lock.
+ARG AUTOVOICE_X86_BASE_IMAGE=nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:605fb0c8acf8674e164d822da8a8521f3a655056e569f0899e72ae940e1fe7dc
+
+FROM ${AUTOVOICE_X86_BASE_IMAGE} AS base
+
+LABEL maintainer="AutoVoice Team"
+LABEL version="0.1.0"
+LABEL description="AutoVoice - GPU-accelerated singing voice conversion (x86_64, CUDA 13.0)"
+
+WORKDIR /app
+
+# System dependencies. Ubuntu 24.04 ships Python 3.12 (the env's version) and FFmpeg
+# 6.1 (torchcodec, the torchaudio load/save backend, supports FFmpeg 4-8; pydub runs
+# the ffmpeg binary). build-essential and python3.12-dev build the lock's sdists
+# (pyworld, pesq, webrtcvad, ...) and let triton/torch.compile build their launchers.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-venv \
+    python3.12-dev \
+    build-essential \
+    ffmpeg \
+    libsndfile1 \
+    sox \
+    libportaudio2 \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Ubuntu marks its Python as externally managed (PEP 668), so use a venv.
+# torch finds the CUDA wheels' libraries through its RUNPATH, but onnxruntime-gpu's
+# CUDA and TensorRT providers do not (on the host they needed onnxruntime.preload_dlls()),
+# so put the wheels' library directories on LD_LIBRARY_PATH. They hold the same files
+# torch loads; the build checks below fail if the wheel layout changes.
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:${PATH} \
+    AUTOVOICE_PIP_CUDA_LIBS=/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:/opt/venv/lib/python3.12/site-packages/nvidia/cudnn/lib:/opt/venv/lib/python3.12/site-packages/nvidia/nccl/lib:/opt/venv/lib/python3.12/site-packages/nvidia/cusparselt/lib:/opt/venv/lib/python3.12/site-packages/nvidia/nvshmem/lib:/opt/venv/lib/python3.12/site-packages/tensorrt_libs
+ENV LD_LIBRARY_PATH=${AUTOVOICE_PIP_CUDA_LIBS}:${LD_LIBRARY_PATH}
+RUN python3.12 -m venv /opt/venv
+
+# Python dependencies (cached layer). setup.py reads requirements-runtime.txt, so it
+# stays in /app for the `pip install -e .` in the production stage.
+COPY requirements-runtime.txt requirements-x86_64.lock.txt environment.autovoice-x86-linux-64.lock ./
+# - The pip lock is a complete freeze of the verified env's pip-owned packages, so it
+#   installs with --no-deps (no re-resolve). Lines with a +cuNNN local version (torch,
+#   torchaudio, torch_tensorrt) come from the PyTorch cu130 index only, everything else
+#   from PyPI only, as when the env was resolved. With the PyTorch index as an extra
+#   index, `torchcodec==0.11.1` would match the index's 0.11.1+cu130 build instead of
+#   the PyPI build the lock records.
+# - packaging and wheel are conda-owned in that env, so the pip lock lacks them. Their
+#   versions are taken from the conda lock (packaging is needed by transformers,
+#   huggingface_hub, torch_tensorrt, ...).
+# - The install must reproduce the lock exactly, then torch must be the cu130 build
+#   with sm_120 kernels. torch.cuda.get_arch_list() returns [] without a GPU (as in
+#   `docker build`), so the check reads the compile-time arch flags instead.
+# - onnxruntime's CUDA/TensorRT provider libraries must resolve every dependency except
+#   libcuda.so.1 (the driver, which the NVIDIA container runtime injects at run time).
+#   Sessions on those providers need a GPU and are not exercised here.
+# - triton (torch.compile) compiles a C launcher at run time: needs cc and Python.h.
+RUN set -eux; \
+    conda_pkgs="$(sed -n \
+        -e 's#^.*/\(packaging\)-\([^-]*\)-[^-]*\.conda$#\1==\2#p' \
+        -e 's#^.*/\(wheel\)-\([^-]*\)-[^-]*\.conda$#\1==\2#p' \
+        environment.autovoice-x86-linux-64.lock)"; \
+    test "$(echo "$conda_pkgs" | grep -c '==')" -eq 2; \
+    grep -Ev '^[[:space:]]*(#|$)' requirements-x86_64.lock.txt > /tmp/lock.unsorted; \
+    grep -E '\+cu[0-9]+$' /tmp/lock.unsorted > /tmp/lock-cuda.txt; \
+    grep -Ev '\+cu[0-9]+$' /tmp/lock.unsorted > /tmp/lock-pypi.txt; \
+    test -s /tmp/lock-cuda.txt; \
+    python -m pip install --no-cache-dir "$(grep -E '^pip==' /tmp/lock-pypi.txt)"; \
+    python -m pip install --no-cache-dir --no-deps -r /tmp/lock-pypi.txt $conda_pkgs; \
+    python -m pip install --no-cache-dir --no-deps \
+        --index-url https://download.pytorch.org/whl/cu130 -r /tmp/lock-cuda.txt; \
+    LC_ALL=C sort -u /tmp/lock.unsorted > /tmp/lock.txt; \
+    python -m pip list --format=freeze > /tmp/installed.unsorted; \
+    LC_ALL=C sort /tmp/installed.unsorted > /tmp/installed.txt; \
+    missing="$(LC_ALL=C comm -23 /tmp/lock.txt /tmp/installed.txt)"; \
+    if [ -n "$missing" ]; then \
+        echo "Installed packages differ from requirements-x86_64.lock.txt:" >&2; \
+        echo "$missing" >&2; \
+        exit 1; \
+    fi; \
+    for d in $(echo "$AUTOVOICE_PIP_CUDA_LIBS" | tr ':' ' '); do test -d "$d"; done; \
+    for f in /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so \
+             /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime_providers_tensorrt.so; do \
+        unresolved="$(ldd "$f" | grep 'not found' | grep -v 'libcuda\.so\.1' || true)"; \
+        if [ -n "$unresolved" ]; then \
+            echo "$f has unresolved libraries:" >&2; \
+            echo "$unresolved" >&2; \
+            exit 1; \
+        fi; \
+    done; \
+    cc --version; \
+    test -f "$(python -c 'import sysconfig; print(sysconfig.get_paths()["include"])')/Python.h"; \
+    python -c "import torch, torchaudio, tensorrt, onnxruntime; \
+from torchcodec.decoders import AudioDecoder; \
+arch = torch._C._cuda_getArchFlags().split(); \
+providers = onnxruntime.get_available_providers(); \
+assert torch.__version__ == '2.11.0+cu130', torch.__version__; \
+assert 'sm_120' in arch, arch; \
+assert 'CUDAExecutionProvider' in providers and 'TensorrtExecutionProvider' in providers, providers; \
+print('torch', torch.__version__, 'CUDA', torch.version.cuda, 'arch', arch); \
+print('torchaudio', torchaudio.__version__, 'tensorrt', tensorrt.__version__, \
+      'onnxruntime', onnxruntime.__version__, providers)"; \
+    rm -f /tmp/lock.unsorted /tmp/lock-cuda.txt /tmp/lock-pypi.txt /tmp/lock.txt \
+        /tmp/installed.unsorted /tmp/installed.txt
+
+# Frontend build stage
+FROM node:20-slim@sha256:3d0f05455dea2c82e2f76e7e2543964c30f6b7d673fc1a83286736d44fe4c41c AS frontend
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci
+COPY frontend/ .
+RUN npm run build
+
+# Production stage
+FROM base AS production
+
+# Copy built frontend assets
+COPY --from=frontend /app/frontend/dist /app/static
+
+# Copy application source
+COPY src/ src/
+COPY config/ config/
+COPY main.py .
+COPY pyproject.toml setup.py ./
+# Seed-VC code (git submodule; `git submodule update --init` first). Its checkpoints
+# are excluded by .dockerignore and mounted at runtime (docker-compose.yaml).
+COPY models/seed-vc/ models/seed-vc/
+
+# Install package (editable for development flexibility) without re-resolving
+# dependencies; the image already installed the locked dependency set above.
+# setup.py reads /app/requirements-runtime.txt, copied in the base stage.
+RUN pip install --no-cache-dir --no-deps -e .
+
+# Fail the build when the Seed-VC submodule is missing or does not import.
+RUN test -f models/seed-vc/seed_vc_wrapper.py \
+    || { echo "models/seed-vc is empty: run 'git submodule update --init models/seed-vc'" >&2; exit 1; }; \
+    PYTHONDONTWRITEBYTECODE=1 python -c "import sys; sys.path.insert(0, 'models/seed-vc'); import seed_vc_wrapper"
+
+# Create necessary directories
+RUN mkdir -p /app/models/pretrained \
+    /app/data/voice_profiles \
+    /app/data/uploads \
+    /app/data/outputs \
+    /app/logs
+
+# Non-root user for security. Use a system account so we do not collide with
+# pre-existing UIDs in the base image. ~/.cache holds Hugging Face and torch hub
+# downloads (BigVGAN, Whisper, HTDemucs, ...); compose mounts a volume there.
+RUN if ! getent group autovoice >/dev/null; then groupadd --system autovoice; fi && \
+    if ! id -u autovoice >/dev/null 2>&1; then useradd --system --create-home --gid autovoice autovoice; fi && \
+    install -d -o autovoice -g autovoice /home/autovoice/.cache && \
+    chown -R autovoice:autovoice /app
+USER autovoice
+
+# Environment configuration. No CUDA_HOME: as on the verified host, there is no CUDA
+# toolkit; the pip wheels bundle the CUDA runtime libraries.
+ENV PYTHONPATH=/app/src \
+    PYTHONUNBUFFERED=1 \
+    PYTHONNOUSERSITE=1 \
+    LOG_LEVEL=info \
+    TORCH_CUDA_ARCH_LIST="12.0"
+
+# Expose ports
+EXPOSE 5000
+
+# Health check (readiness probe)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:5000/ready || exit 1
+
+# Graceful shutdown timeout
+STOPSIGNAL SIGTERM
+
+# Default command
+CMD ["autovoice", "serve", "--host", "0.0.0.0", "--port", "5000"]
