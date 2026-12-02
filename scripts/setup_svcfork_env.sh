@@ -3,7 +3,8 @@
 # (serving: auto_voice.inference.svc_fork_bridge; training: svc_fork_trainer).
 #
 # Reproduces the env by hand-built recipe:
-#  1. clone the working autovoice-thor env (keeps the proven Jetson CUDA torch;
+#  1. clone the platform's main env (autovoice-thor on Jetson, autovoice-x86 on
+#     x86_64) so the proven CUDA torch is kept;
 #     pyworld / praat-parselmouth / torchcrepe already build there),
 #  2. pip install so-vits-svc-fork,
 #  3. install a sitecustomize shim routing torchaudio.load/save through
@@ -13,7 +14,16 @@
 # Idempotent. Override env names via AUTOVOICE_BASE_ENV / AUTOVOICE_SVCFORK_ENV.
 set -euo pipefail
 
-BASE_ENV="${AUTOVOICE_BASE_ENV:-autovoice-thor}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "$(uname -m)" in
+  x86_64|amd64)
+    DEFAULT_BASE_ENV="autovoice-x86"
+    # Keep pip from replacing the cloned cu130 torch with a PyPI build.
+    export PIP_CONSTRAINT="${PIP_CONSTRAINT:-$REPO_ROOT/requirements-torch-x86_64-cu130.txt}"
+    ;;
+  *) DEFAULT_BASE_ENV="autovoice-thor" ;;
+esac
+BASE_ENV="${AUTOVOICE_BASE_ENV:-$DEFAULT_BASE_ENV}"
 FORK_ENV="${AUTOVOICE_SVCFORK_ENV:-svcfork}"
 CONDA_ROOT="${CONDA_ROOT:-$HOME/anaconda3}"
 

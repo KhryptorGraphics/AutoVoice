@@ -1,0 +1,27 @@
+# Pinned CUDA PyTorch stack for x86_64 + RTX 50-series (Blackwell, sm_120).
+#
+# Used two ways by scripts/setup_x86_env.sh:
+#   1. installed first from the PyTorch cu130 index
+#   2. exported as PIP_CONSTRAINT for every later pip call, so transitive deps
+#      (demucs, transformers, resemblyzer, `pip install -e .`) cannot swap in a
+#      PyPI torch build.
+#
+# torch 2.11.0 is the newest release with a matching torchaudio (torchaudio stops
+# at 2.11). cu130 wheels include sm_120 kernels and match the Thor's CUDA 13 line;
+# they need an NVIDIA driver that supports CUDA 13.0 (R580+). torchaudio >= 2.9
+# routes load/save/info through torchcodec; 0.11.x is the release paired with
+# torch 2.11.
+torch==2.11.0
+torchaudio==2.11.0
+torchcodec==0.11.1
+# torch 2.11 declares setuptools<82; pyworld still imports pkg_resources.
+setuptools<82
+
+# API-compatibility caps. The project code and the vendored Seed-VC (whose own
+# requirements pin transformers 4.46 / librosa 0.10 / huggingface-hub>=0.28) target
+# these majors. Without the caps a fresh resolve picks huggingface-hub 2.x (BigVGAN
+# from_pretrained breaks), transformers 5.x and librosa 1.x (non-finite output on
+# 1-sample pitch shift).
+huggingface-hub>=0.28,<1.0
+transformers>=4.46,<5
+librosa>=0.10,<1.0

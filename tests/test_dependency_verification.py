@@ -13,6 +13,7 @@ from auto_voice.utils.dependency_verification import (
     check_dependency,
     check_python_environment,
     default_dependencies,
+    default_env_name,
     infer_env_name,
 )
 
@@ -22,6 +23,13 @@ def test_infer_env_name_from_conda_path():
         infer_env_name("/home/kp/anaconda3/envs/autovoice-thor/bin/python")
         == "autovoice-thor"
     )
+
+
+def test_default_env_name_is_per_architecture():
+    assert default_env_name("aarch64") == "autovoice-thor"
+    assert default_env_name("x86_64") == "autovoice-x86"
+    assert default_env_name("AMD64") == "autovoice-x86"
+    assert default_env_name("riscv64") == "autovoice-riscv64"
 
 
 def test_infer_env_name_returns_none_without_env_segment():
@@ -48,10 +56,11 @@ def test_check_python_environment_prefers_configured_env_prefix(monkeypatch, tmp
 
 
 def test_check_python_environment_uses_current_prefix_when_path_matches(monkeypatch, tmp_path):
-    executable = tmp_path / "miniconda3" / "envs" / "autovoice-thor" / "bin" / "python"
+    executable = tmp_path / "miniconda3" / "envs" / default_env_name() / "bin" / "python"
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.write_text("", encoding="utf-8")
 
+    monkeypatch.delenv("AUTOVOICE_ENV_NAME", raising=False)
     monkeypatch.delenv("AUTOVOICE_ENV_PREFIX", raising=False)
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
     monkeypatch.delenv("CONDA_DEFAULT_ENV", raising=False)
@@ -64,7 +73,8 @@ def test_check_python_environment_uses_current_prefix_when_path_matches(monkeypa
 
 
 def test_check_python_environment_ignores_unrelated_active_conda_env(monkeypatch, tmp_path):
-    executable = tmp_path / "miniconda3" / "envs" / "autovoice-thor" / "bin" / "python"
+    platform_env = default_env_name()
+    executable = tmp_path / "miniconda3" / "envs" / platform_env / "bin" / "python"
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.write_text("", encoding="utf-8")
 
@@ -75,8 +85,8 @@ def test_check_python_environment_ignores_unrelated_active_conda_env(monkeypatch
 
     status = check_python_environment(executable=str(executable))
 
-    assert status["expected_env_name"] == "autovoice-thor"
-    assert status["expected_env_prefix"].endswith("/envs/autovoice-thor")
+    assert status["expected_env_name"] == platform_env
+    assert status["expected_env_prefix"].endswith(f"/envs/{platform_env}")
     assert status["matches_expected_env"] is True
     assert status["matches_expected_executable"] is True
 

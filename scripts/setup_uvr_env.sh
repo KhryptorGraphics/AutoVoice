@@ -2,8 +2,8 @@
 # Create the isolated `uvr` conda env used by the lead/backing vocal
 # separation bridge (auto_voice.inference.separation_bridge).
 #
-# Same recipe as setup_svcfork_env.sh: clone the working autovoice-thor env
-# (keeps the proven Jetson CUDA torch — the Mel-Band RoFormer karaoke models
+# Same recipe as setup_svcfork_env.sh: clone the platform's main env
+# (autovoice-thor / autovoice-x86; keeps the proven CUDA torch — the Mel-Band RoFormer karaoke models
 # run on torch CUDA), then layer the tools on top:
 #   - audio-separator: runs UVR-family separation models (MIT; models are
 #     community checkpoints, typically non-commercial — same posture as our
@@ -14,7 +14,16 @@
 # Idempotent. Override env names via AUTOVOICE_BASE_ENV / AUTOVOICE_UVR_ENV.
 set -euo pipefail
 
-BASE_ENV="${AUTOVOICE_BASE_ENV:-autovoice-thor}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "$(uname -m)" in
+  x86_64|amd64)
+    DEFAULT_BASE_ENV="autovoice-x86"
+    # Keep pip from replacing the cloned cu130 torch with a PyPI build.
+    export PIP_CONSTRAINT="${PIP_CONSTRAINT:-$REPO_ROOT/requirements-torch-x86_64-cu130.txt}"
+    ;;
+  *) DEFAULT_BASE_ENV="autovoice-thor" ;;
+esac
+BASE_ENV="${AUTOVOICE_BASE_ENV:-$DEFAULT_BASE_ENV}"
 UVR_ENV="${AUTOVOICE_UVR_ENV:-uvr}"
 CONDA_ROOT="${CONDA_ROOT:-$HOME/anaconda3}"
 
@@ -44,7 +53,7 @@ echo "Verifying CUDA torch survived the install..."
 "$PY" - <<'PYEOF'
 import torch
 assert torch.cuda.is_available(), (
-    "CUDA torch was clobbered by pip; reinstall the Jetson torch wheel")
+    "CUDA torch was clobbered by pip; reinstall the platform torch wheel")
 print("torch", torch.__version__, "cuda OK")
 PYEOF
 

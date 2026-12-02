@@ -14,6 +14,7 @@ These documents describe the current MVP behavior and should be treated as the s
 - [frontend-persistence-boundaries.md](./frontend-persistence-boundaries.md): what lives in browser `localStorage` versus what is owned by backend storage
 - [api/README.md](./api/README.md): REST and WebSocket API entrypoint
 - [deployment.md](./deployment.md): current compose, hosted preflight, release-candidate, and completion-matrix deployment contract
+- [deployment-x86.md](./deployment-x86.md): x86_64 / WSL2 + RTX 50-series (sm_120) environment, acceleration stack, and Thor-to-x86 migration
 - [production-readiness-closeout-2026-04-28.md](./production-readiness-closeout-2026-04-28.md): latest production verification results, support boundary, and remaining release blockers
 - [quality-ux-post-release.md](./quality-ux-post-release.md): quality and operator-UX milestone for improving local/private readiness evidence; not a public/commercial launch declaration
 - [public-commercial-launch-gate.md](./public-commercial-launch-gate.md): `AV-3rfd.18` launch blockers and evidence required before public/commercial readiness can be claimed

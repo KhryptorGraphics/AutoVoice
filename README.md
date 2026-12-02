@@ -56,7 +56,7 @@ browser host with `AUTOVOICE_LAN_HOST=<lan-ip-or-hostname>` when needed.
 
 Supported local CUDA targets:
 
-- `x86_64` Linux with CUDA-capable NVIDIA GPUs
+- `x86_64` Linux / WSL2 with NVIDIA GPUs from `sm_75` to `sm_120` (validated on an RTX 5080) and a CUDA 13 driver: `scripts/setup_x86_env.sh`, see [docs/deployment-x86.md](docs/deployment-x86.md)
 - `aarch64` Linux with CUDA-capable NVIDIA GPUs, including NVIDIA Thor / `sm_110`
 
 ## Data and Config

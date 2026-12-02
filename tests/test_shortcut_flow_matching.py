@@ -15,6 +15,12 @@ import os
 # Add Seed-VC modules to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../models/seed-vc'))
 
+# shortcut_flow_matching lives in a seed-vc submodule commit (7582054) that was
+# never pushed upstream; skip where only the upstream submodule is checked out.
+pytest.importorskip(
+    "modules.shortcut_flow_matching",
+    reason="seed-vc submodule lacks the local shortcut_flow_matching commit",
+)
 from modules.shortcut_flow_matching import ShortcutFlowMatching, StepSizeEmbedder, enable_shortcut_cfm
 
 

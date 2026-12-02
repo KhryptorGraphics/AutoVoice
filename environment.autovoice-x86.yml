@@ -1,0 +1,20 @@
+# AutoVoice conda environment for x86_64 Linux / WSL2 with an NVIDIA RTX 50-series
+# (Blackwell, sm_120) GPU. Jetson Thor uses environment.autovoice-thor.yml instead.
+#
+# Do not `conda env create -f` this file directly: it only provides the interpreter
+# and native audio libraries. scripts/setup_x86_env.sh creates it, then installs the
+# pinned CUDA torch stack (requirements-torch-x86_64-cu130.txt) before the project
+# requirements, so pip cannot replace the CUDA build with a PyPI torch.
+#
+# conda-forge only: the Anaconda `defaults` channel needs an interactive ToS acceptance.
+name: autovoice-x86
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - ffmpeg>=6,<8   # torchcodec (torchaudio.load/save/info backend) links FFmpeg 4-7
+  - libsndfile
+  - sox
+  - portaudio      # sounddevice (karaoke speaker/headphone routing)

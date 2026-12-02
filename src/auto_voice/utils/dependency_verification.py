@@ -9,10 +9,33 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import os
+import platform
 import sys
 
 
-DEFAULT_EXPECTED_ENV_NAME = "autovoice-thor"
+# Canonical conda env per host architecture: Jetson Thor (aarch64) and
+# x86_64 workstations need different CUDA torch builds, so they get separate envs
+# (environment.autovoice-thor.yml vs. environment.autovoice-x86.yml).
+PLATFORM_ENV_NAMES = {
+    "aarch64": "autovoice-thor",
+    "arm64": "autovoice-thor",
+    "x86_64": "autovoice-x86",
+    "amd64": "autovoice-x86",
+}
+
+
+def default_env_name(machine: Optional[str] = None) -> str:
+    """Return the canonical AutoVoice env name for a CPU architecture.
+
+    Unknown architectures get an explicit ``autovoice-<machine>`` name rather than
+    silently borrowing another platform's env.
+    """
+
+    arch = (machine or platform.machine() or "unknown").strip().lower()
+    return PLATFORM_ENV_NAMES.get(arch, f"autovoice-{arch}")
+
+
+DEFAULT_EXPECTED_ENV_NAME = default_env_name()
 
 
 @dataclass(frozen=True)

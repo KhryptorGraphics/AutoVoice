@@ -3,19 +3,23 @@
 # Usage: ./run_tests.sh [mode]
 # Modes: smoke, fast, all, coverage, coverage_remaining, cuda
 
+# Interpreter: $AUTOVOICE_PYTHON, else the canonical env for this architecture
+# (autovoice-thor on aarch64, autovoice-x86 on x86_64; see scripts/common_env.sh).
+# Fails instead of falling back to whatever python is on PATH.
+
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Activate conda env if available
-if command -v conda &>/dev/null; then
-    eval "$(conda shell.bash hook)"
-    conda activate autovoice-thor 2>/dev/null || true
+source "$SCRIPT_DIR/scripts/common_env.sh"
+if ! autovoice_activate_env; then
+    echo "AutoVoice env '$AUTOVOICE_ENV_NAME' not found; create it (scripts/setup_x86_env.sh" \
+         "on x86_64, scripts/setup_pytorch_env.sh on Jetson) or set AUTOVOICE_PYTHON." >&2
+    exit 1
 fi
+echo "Using $PYTHON"
 
-export PYTHONPATH="$SCRIPT_DIR/src:$PYTHONPATH"
-export PYTHONNOUSERSITE=1
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
 MODE="${1:-fast}"

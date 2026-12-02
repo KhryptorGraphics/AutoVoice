@@ -1,0 +1,26 @@
+# GPU acceleration stack for x86_64 + CUDA 13 + Blackwell (sm_120). Installed by
+# scripts/setup_x86_env.sh (skip with --no-tensorrt) with the PyTorch cu130 index as
+# an extra index and requirements-torch-x86_64-cu130.txt as PIP_CONSTRAINT.
+# Jetson gets TensorRT from JetPack instead.
+#
+# Not included, because no build exists for torch 2.11 + cu130 (and nothing in
+# src/ imports them): flash-attn, xformers. torch's built-in SDPA already
+# dispatches to flash / memory-efficient attention kernels on sm_120, and triton
+# (torch.compile) ships with torch.
+
+# ONNX export + ONNX Runtime with CUDA 13 / cuDNN 9 execution providers.
+# (Replaces CPU `onnxruntime`; both provide the same module, so the setup script
+# uninstalls the CPU one first.)
+onnx>=1.17
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+
+# TensorRT: 10.15 is the line torch-tensorrt 2.11 is built against (>=10.15.1,<10.16).
+# Same 10.x API as JetPack 7's 10.13. Engines are tied to GPU arch and TensorRT
+# version, so rebuild them on this host and never copy .engine files from the Thor.
+tensorrt-cu13==10.15.1.29
+torch-tensorrt==2.11.0+cu130
+
+# Optional training accelerators used by vendored model code:
+# bitsandbytes (MeanVC 8-bit optimizers), accelerate (HQ-SVC / Amphion trainers).
+bitsandbytes==0.50.2
+accelerate>=1.0,<2

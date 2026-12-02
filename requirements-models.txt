@@ -1,0 +1,30 @@
+# Model-runtime and feature dependencies that the code imports but that are not
+# listed in requirements-runtime.txt (they were installed by hand on the Thor).
+# Platform-neutral; installed by scripts/setup_x86_env.sh.
+
+# Seed-VC submodule (canonical quality_seedvc pipeline): seed_vc_wrapper.py,
+# modules/commons.py. pydub shells out to ffmpeg (from the conda env).
+pydub>=0.25
+munch>=4.0
+# descript-audio-codec (`dac`, imported by modules/length_regulator.py) and
+# descript-audiotools are installed separately with --no-deps: audiotools pins
+# protobuf<3.20, which conflicts with onnx/tensorboard. These are their real deps:
+argbind>=0.3.7
+julius
+pyloudnorm
+ffmpy
+flatten-dict
+markdown2
+randomname
+torch-stoi
+rich
+matplotlib
+importlib-resources
+ipython
+
+# Features in src/auto_voice:
+tensorboard        # evaluation/benchmark_runner.py (torch.utils.tensorboard)
+pymysql            # db/schema.py default mysql+pymysql URL
+torchcrepe         # inference/f0_extractor.py crepe F0
+speechbrain        # models/ecapa2_encoder.py
+sounddevice        # karaoke device routing; needs conda-forge portaudio

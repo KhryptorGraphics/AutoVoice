@@ -22,9 +22,9 @@ from typing import Callable, Dict, List, Optional
 
 DEFAULT_SVC_BIN = os.environ.get(
     "AUTOVOICE_SVCFORK_BIN", "/home/kp/anaconda3/envs/svcfork/bin/svc")
-DEFAULT_WORKSPACE_ROOT = os.environ.get(
-    "AUTOVOICE_SVCFORK_WORKSPACE",
-    "/home/kp/thordrive/autofusion/svcfork_ws/profiles")
+# Fork training workspaces (preprocessed data, configs, checkpoints). When unset,
+# train_svc_fork() uses <data_dir>/svcfork_ws/profiles so it works on any host.
+DEFAULT_WORKSPACE_ROOT: Optional[str] = os.environ.get("AUTOVOICE_SVCFORK_WORKSPACE")
 _AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
 _EPOCH_RE = re.compile(r"epoch[^0-9]*([0-9]+)", re.IGNORECASE)
 
@@ -130,7 +130,7 @@ def train_svc_fork(
     data_dir: str,
     *,
     svc_bin: str = DEFAULT_SVC_BIN,
-    workspace_root: str = DEFAULT_WORKSPACE_ROOT,
+    workspace_root: Optional[str] = None,
     f0_method: str = "crepe",
     max_split_seconds: float = 10.0,
     progress_cb: ProgressCB = None,
@@ -148,6 +148,8 @@ def train_svc_fork(
     if epochs < 20:
         epochs = 100  # dataclass default (10) is far too few for a fine-tune
 
+    if workspace_root is None:
+        workspace_root = DEFAULT_WORKSPACE_ROOT or str(Path(data_dir) / "svcfork_ws" / "profiles")
     ws = Path(workspace_root) / profile_id
     if ws.exists():
         shutil.rmtree(ws, ignore_errors=True)

@@ -4,401 +4,193 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-AutoVoice is a GPU-accelerated singing voice conversion and TTS system built with PyTorch, CUDA kernels, and Flask. It converts songs to a target voice while preserving pitch and timing, using the So-VITS-SVC architecture.
+AutoVoice is a local-first singing voice conversion (SVC) and karaoke system: a Flask + Flask-SocketIO backend (`src/auto_voice`), a React 18 + TypeScript + Vite frontend (`frontend/`), and pipelines for voice-profile training, offline song conversion, live karaoke, speaker diarization and YouTube ingest.
 
-## Build & Development Commands
+- Canonical pipelines: **`quality_seedvc`** (offline, Seed-VC) and **`realtime`** (live karaoke, and serving of trained profiles). `quality`, `quality_shortcut` and `realtime_meanvc` are experimental. Docs that describe the product as "So-VITS-SVC" are out of date.
+- Two deployment platforms: Jetson Thor (aarch64, CUDA 13.0, sm_110), where the project was developed, and x86_64 Linux/WSL2 with an RTX 50-series GPU (sm_120). See `docs/deployment-x86.md`.
+- Readiness wording follows `docs/current-truth.md`: local single-user is supported, private hosting is conditional, public/commercial is not ready. Never describe the project as "production-ready".
+- `AGENTS.md` is the long-form conventions reference; `docs/README.md` separates canonical from historical docs. Treat `docs/archive/`, date-stamped `docs/*_2026*.md`, `conductor/`, `scripts/ralph/` and root `EXPERIMENT_*` / `BACKGROUND_VOCAL_*` / `TESTING_SUMMARY_*` files as archival. `architecture.md` is a ~37 MB generated dump — never read it whole.
 
-### Platform (Jetson Thor)
+## Environment
+
+Python runs in a per-architecture conda env (Python 3.12; CI runs 3.11, `python_requires>=3.10`): **`autovoice-thor`** on aarch64, **`autovoice-x86`** on x86_64. Always set `PYTHONNOUSERSITE=1` (blocks `~/.local` package contamination) and `PYTHONPATH=src`:
+
 ```bash
-# Active conda environment (ALWAYS use this)
-PYTHON=/home/kp/anaconda3/envs/autovoice-thor/bin/python
-
-# Run any python command (PYTHONNOUSERSITE prevents system package contamination)
-PYTHONNOUSERSITE=1 PYTHONPATH=src $PYTHON <script.py>
-
-# Run tests
-PYTHONNOUSERSITE=1 PYTHONPATH=src $PYTHON -m pytest tests/ -x --tb=short -q
+source scripts/common_env.sh && autovoice_activate_env   # sets PYTHON, PATH (env bin first), PYTHONPATH, CUDA vars
+# or by hand:
+PY=${AUTOVOICE_PYTHON:-$HOME/anaconda3/envs/autovoice-x86/bin/python}   # autovoice-thor on the Thor
+export PYTHONNOUSERSITE=1 PYTHONPATH=src PATH="$(dirname $PY):$PATH"   # env bin: ffmpeg for pydub/torchcodec
 ```
 
-### Environment Setup
+- **Thor:** `scripts/setup_pytorch_env.sh` (CUDA 13.0, `TORCH_CUDA_ARCH_LIST=11.0`, nightly cu130 torch).
+- **x86_64:** `scripts/setup_x86_env.sh [--from-lock|--write-locks|--no-accel]`.
+  - Pins: torch 2.11.0+cu130 (`requirements-torch-x86_64-cu130.txt`), which is also the `PIP_CONSTRAINT` for every install and caps `huggingface-hub<1`, `transformers<5` and `librosa<1`.
+  - Extra deps: Seed-VC/feature deps (`requirements-models.txt`) and the acceleration stack (`requirements-accel-x86_64.txt`: TensorRT 10.15, torch-tensorrt, onnxruntime-gpu, bitsandbytes, accelerate).
+  - Locks: `environment.autovoice-x86-linux-64.lock` and `requirements-x86_64.lock.txt`.
+- Never install torch from the `cu121` index, and never let pip resolve torch outside these constraints. The Docker image keeps NGC's torch instead of pip-installing one.
+- `scripts/common_env.sh` (`autovoice_activate_env`) picks the env, `CUDA_HOME` and `TORCH_CUDA_ARCH_LIST` from `uname -m`. It honours `AUTOVOICE_PYTHON`, `AUTOVOICE_ENV_NAME` and `AUTOVOICE_ENV_PREFIX`; `run_tests.sh`, `start_autovoice.sh` and the side-env scripts use it. `run_tests.sh` exits if the env is missing.
+- `scripts/verify_gpu_acceleration.py [--core]` executes every backend on the GPU. `scripts/verify_dependencies.py --require-env [--require-tensorrt]` audits imports.
+- Vendor model code lives in git submodules `models/{seed-vc,meanvc,hq-svc}`: run `git submodule update --init --recursive` before working on those paths. The `models/seed-vc` gitlink (`7582054`, adds `modules/shortcut_flow_matching.py`) exists only on the Thor. Elsewhere the checkout lands on upstream `51383ef`; don't commit that gitlink change. Weights: `scripts/download_seed_vc_models.py` and `scripts/download_pretrained_models.py` (into the untracked `models/pretrained/`).
+- The so-vits-svc-fork lane and the lead/backing vocal separator run tools from **separate conda envs** (`svcfork`, `uvr`, `basicpitch`) via subprocess. Create them with `scripts/setup_svcfork_env.sh` and `scripts/setup_uvr_env.sh` (they clone the platform's main env); override the binaries with `AUTOVOICE_SVCFORK_BIN`, `AUTOVOICE_UVR_BIN`, `AUTOVOICE_BASIC_PITCH_BIN`.
+
+## Commands
+
 ```bash
-# Create conda environment
-conda create -n autovoice python=3.12 -y && conda activate autovoice
+# Backend. Dev port 10600 matches the Vite proxy (the CLI default is 0.0.0.0:5000).
+# Outside tests it needs a Flask secret: SECRET_KEY or AUTOVOICE_SECRET_FLASK_SECRET_KEY.
+$PY main.py --host 127.0.0.1 --port 10600   # same as `autovoice serve ...` after `pip install -e .`
+scripts/start_autovoice.sh                  # persists a secret in data/flask_secret.key, serves :10600
+scripts/local_https_dev.sh                  # self-signed HTTPS: backend :5443, frontend :3443 (browser mic capture)
 
-# Install PyTorch with CUDA (REQUIRED FIRST)
-pip install torch torchaudio torchvision --index-url https://download.pytorch.org/whl/cu121
+# Frontend (in frontend/; npm, Node 20 in CI)
+npm ci && npm run dev                       # Vite :3443; proxies /api, /health, /socket.io to VITE_BACKEND_URL (default http://localhost:10600)
+npm run lint && npm run typecheck && npm run build
+npm run test:e2e                            # Playwright *.smoke.spec.ts against a mocked API (Vite :4273)
+npm run test:e2e:live                       # *.live.spec.ts against tests/live_backend_server.py (:5051)
 
-# Install dependencies
-pip install -r requirements.txt
+# Backend tests
+./run_tests.sh [smoke|fast|all|coverage|coverage_remaining|cuda]   # default fast = -m "not slow and not very_slow"
+PYTHONNOUSERSITE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 $PY -m pytest tests/test_web_api.py::TestClass::test_name -q
+PYTHONNOUSERSITE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 $PY -m pytest -q tests/test_web_utils.py tests/test_web_api.py \
+  tests/test_pipeline_status_api.py tests/test_training_ui_routes.py tests/test_web_api_presets.py \
+  tests/test_web_app_lifecycle.py tests/test_websocket_contract.py tests/test_api_docs_contract.py   # CI contract lane
 
-# Build CUDA extensions
-pip install -e .
+# Formatting: black + isort, line length 100 (from `pip install -e .[dev]`). Not enforced in CI and there is
+# no mypy/ruff gate — format only the code you touch.
+black <files> && isort <files>
+
+# Contract and audit scripts
+$PY -m compileall src tests
+$PY scripts/run_remaining_module_coverage.py   # per-module coverage minimums (CI gate)
+$PY scripts/validate_experimental_evidence.py  # experimental-feature evidence registry (CI gate)
+$PY scripts/check_dependency_contract.py       # requirements.lock hash contract
+$PY scripts/audit_repo_boundaries.py           # no tracked node_modules/, output/, reports/
+
+# Profiles-DB migrations (URL from AUTOVOICE_DATABASE_URL)
+alembic upgrade head
+alembic revision --autogenerate -m "describe change"
+
+# Docker: needs SECRET_KEY. Backend :10001, frontend :3000; --profile monitoring adds Prometheus :10002 / Grafana :10003
+docker compose up --build
 ```
-
-### Running the Application
-```bash
-# Start server (Flask + SocketIO)
-python main.py --host 127.0.0.1 --port 10600
-
-# With Docker
-docker-compose up
-```
-
-### Testing
-```bash
-# Run complete test suite
-./run_tests.sh all
-
-# Quick smoke tests (< 30s)
-./run_tests.sh smoke
-
-# Fast tests (excludes slow)
-./run_tests.sh fast
-
-# With coverage report
-./run_tests.sh coverage
-
-# Run specific test file
-pytest tests/test_voice_conversion.py -v
-
-# Run by marker
-pytest tests/ -m cuda -v
-pytest tests/ -m "not slow" -v
-```
-
-### Code Quality
-```bash
-black src/ tests/
-isort src/ tests/
-mypy src/auto_voice
-```
-
-### Key Scripts
-- `scripts/setup_pytorch_env.sh` - Automated PyTorch/CUDA setup
-- `scripts/build_and_test.sh` - Build and verify
-- `scripts/verify_bindings.py` - Verify CUDA extension build
-- `scripts/download_pretrained_models.py` - Download model weights
 
 ## Architecture
 
-### Source Structure (`src/`)
+### Offline conversion flow
+
 ```
-auto_voice/
-  inference/           # Voice conversion pipeline (So-VITS-SVC)
-    singing_conversion_pipeline.py  # Main conversion entry point
-    voice_cloner.py                 # Speaker encoder/profile creation
-    realtime_voice_conversion_pipeline.py
-  models/              # Neural network architectures
-    encoder.py         # Content/pitch encoders
-    vocoder.py         # HiFiGAN vocoder
-  audio/               # Audio processing utilities
-  evaluation/          # Quality metrics (pitch RMSE, speaker similarity)
-  web/                 # Flask API + SocketIO handlers
-    app.py             # create_app() factory
-    api.py             # REST endpoints
-  training/            # Training pipeline
-  gpu/                 # GPU memory management
-  monitoring/          # Prometheus metrics
-cuda_kernels/          # Custom CUDA kernels (.cu files)
+autovoice serve (cli.py) → ConfigLoader → create_app() → socketio.run
+POST /api/v1/convert/song → app.job_manager (web/job_manager.py, ThreadPoolExecutor)
+  → JobManager._convert_with_resolved_pipeline
+      realtime                          → web/offline_realtime.py → PipelineFactory("realtime"),
+                                          serving {id}_full_model.pt / {id}_adapter_model.pt when present
+      quality                           → app.singing_conversion_pipeline.convert_song (SingingConversionPipeline)
+      quality_seedvc / quality_shortcut → PipelineFactory.get_pipeline(t).set_reference_from_profile_id(id).convert(...)
+  → Socket.IO to the job_id room: job_progress / job_completed / job_failed (plus legacy conversion_* aliases)
+  → output under DATA_DIR, served by GET /api/v1/convert/download/<job_id>
 ```
 
-### Key Classes
-- `SingingConversionPipeline` - Main voice conversion class (`inference/singing_conversion_pipeline.py`)
-- `VoiceCloner` - Creates voice profiles from audio samples (`inference/voice_cloner.py`)
-- `create_app()` - Flask app factory (`web/app.py`)
+Routing that is easy to miss:
+- A profile whose `active_model_type` is `full_model` and that requests `quality_seedvc`/`quality_shortcut` is **rerouted to `quality`**.
+- **`quality` is overloaded**: offline web jobs run `SingingConversionPipeline`, but `PipelineFactory.get_pipeline('quality')` returns `SOTAConversionPipeline` (CoMoSVC), which also backs `StreamingConversionPipeline`.
+- **Fork HQ lane**: in `SingingConversionPipeline.convert_song`, a profile with a registry file at `DATA_DIR/fork_models/<id>.json` takes `_convert_song_fork_hq` — so-vits-svc-fork via `inference/svc_fork_bridge.py` (subprocess in the `svcfork` env), 44.1 kHz stereo. Multi-speaker diarization, backing-vocal conversion (`inference/separation_bridge.py`: UVR karaoke model + basic-pitch) and `preserve_speakers` exist only in this lane; `quality_overrides` apply to both. Other profiles take the legacy in-repo lane (`ModelManager`).
+- **Live karaoke** (`/karaoke` namespace, `web/karaoke_session.py`): trained profiles (`full_model`/`adapter`) → `RealtimeVoiceConversionPipeline`; otherwise `TRTStreamingPipeline` when TensorRT engines exist, else `StreamingConversionPipeline`.
 
-### Frontend (`frontend/`)
-React + TypeScript + Vite + Tailwind CSS
-```bash
-cd frontend && npm install && npm run dev
-```
+### Pipelines, models and training
+- `runtime_contract.PIPELINE_DEFINITIONS` is the source of truth for pipeline names, modes, sample rates (`realtime` 22.05 kHz, `quality_seedvc`/`quality_shortcut` 44.1 kHz, `quality` 24 kHz, `realtime_meanvc` 16 kHz) and canonical vs. experimental status. Normalize user input with `normalize_pipeline_choice()`. Trained profiles are served by `realtime`; reference-audio (zero-shot) conversion uses `quality_seedvc`.
+- `inference/pipeline_factory.PipelineFactory` is a singleton (`get_instance()` / `reset_instance()`) that builds pipelines lazily, caches them and tracks GPU memory.
+- Trained artifacts: `{profile}_full_model.pt`, `{profile}_adapter.pt` (LoRA deltas only, for `AdapterManager`) and `{profile}_adapter_model.pt` (self-contained base + LoRA). `inference/model_manager.build_voice_model_from_checkpoint` detects the model family from the state dict and rejects deltas-only payloads.
+- `training/job_manager.TrainingJobManager` runs LoRA or full-model jobs in background threads (`threading.Event` for cancel/resume) and can auto-queue full-model training once a profile has enough clean vocals. Jobs with `architecture == "svc_fork"` go to `training/svc_fork_trainer.py`, which trains in the `svcfork` env and writes the `fork_models/` registry that serving reads.
 
-### API Endpoints
-- `GET /health` - Health check with component status
-- `POST /api/v1/voice/clone` - Create voice profile
-- `POST /api/v1/convert/song` - Convert song to target voice
-- `GET /api/v1/convert/status/{id}` - Check conversion status
-- WebSocket events for real-time progress
+### Web layer
+- `web/app.py::create_app(config=None, testing=None) -> (Flask, SocketIO)`. No DI container: components hang off `app` (`app.job_manager`, `app.state_store`, `app.voice_cloner`, `app.singing_conversion_pipeline`, `app.karaoke_manager`; `app.conversion_workflow_manager` and `app._training_job_manager` are created lazily in `web/api.py`). `testing=True` skips ML component init; `testing=True` or a `TESTING` config runs Socket.IO in `threading` mode instead of `eventlet`. Outside testing mode a missing Flask secret raises `SecretError`.
+- `web/api.py` owns `api_bp` (`/api/v1`). Each `web/api_*.py` exposes `register_*_routes(api_bp)` and reaches shared symbols through `_root()` (a lazy import of `web/api.py`). Tests patch `auto_voice.web.api.<Symbol>` (e.g. `PipelineFactory`, `PIPELINE_FACTORY_AVAILABLE`), so keep shared references on `api.py`; its optional imports use `try/except ImportError` + `*_AVAILABLE` flags.
+- Errors go out as JSON `{"error": ...}` via `web/utils.py` (`validation_error_response`, `not_found_response`, `service_unavailable_response`, `error_response`); 5xx bodies are redacted when `web/security.py` enables response redaction.
+- Socket.IO namespaces are `/` (job rooms) and `/karaoke`; there is no `/training` namespace. Profile routes are `/api/v1/voice/profiles/*`; `/api/v1/profiles/*` are compatibility helpers.
 
-## Test Markers
-Tests use pytest markers defined in `pytest.ini`:
-- `smoke` - Fast validation
-- `cuda` - Requires GPU
-- `slow` / `very_slow` - Long-running tests
-- `integration` - Component interaction tests
-- `performance` - Benchmarks
-- `tensorrt` - TensorRT-specific tests
-- `browser` - Browser automation tests (VNC display required)
+### State and config
+- `web/persistence.AppStateStore` keeps JSON under `DATA_DIR/app_state/` (RLock-guarded): jobs, presets, history, assets. `storage/paths.py::resolve_*_dir` defines the data layout; `storage/voice_profiles.VoiceProfileStore` holds profile JSON, `.npy` embeddings and `.pt` weights.
+- Two independent SQLAlchemy stacks: `profiles/db/session.py` (Postgres via `AUTOVOICE_DATABASE_URL`, Alembic-migrated) and `db/schema.py` (tracks and speaker clusters; MySQL by default, `AUTOVOICE_DB_TYPE=sqlite` for SQLite).
+- `config/loader.ConfigLoader` merges defaults < YAML (`config/gpu_config.yaml` by default) < `AUTOVOICE_*` env vars. A flat key matches a known top-level section (`AUTOVOICE_SERVER_PORT` → `server.port`); `__` forces nesting (`AUTOVOICE_GPU__DEVICE` → `gpu.device`).
+- Frontend product state comes from the backend (REST via `frontend/src/services/api.ts`, Socket.IO via `services/websocket.ts`). `localStorage` may hold only the `autovoice_*` preference keys listed in `docs/frontend-persistence-boundaries.md`.
 
-## Test Coverage
+## Coding Rules
 
-**Canonical readiness signal:** the completion matrix
-(`reports/completion/latest/completion_matrix.json`) and
-[docs/current-truth.md](docs/current-truth.md) — not the snapshot figures below.
+- **No silent fallbacks**: raise `RuntimeError` or a domain exception (`ConversionError`, `SeparationError`, `InvalidAudioError`, `ProfileNotFoundError`, `TrainingCancelledError`, `ConfigLoadError`, `SecretError`) rather than passing through. CUDA-only classes (`SeedVCPipeline`, `SOTAConversionPipeline`, `HQSVCWrapper`, `TrainingJobManager(require_gpu=True)`) raise `RuntimeError("CUDA is required for …")`; new GPU-only code should use the helpers in `inference/gpu_enforcement.py` / `training/gpu_enforcement.py`. Documented CPU paths: device auto-detect in `PipelineFactory`, `SingingConversionPipeline` and `create_app`; `realtime_meanvc` (CPU by design); and `gpu/cuda_kernels.py`, whose PyTorch fallback is what actually runs because the `.cu` sources listed in `setup.py` don't exist.
+- **Speaker embedding**: mel statistics — mean + std over 128 mel bins = 256 dims, L2-normalized (`VoiceCloner._extract_mel_stat_embedding`). Feature contract (`models/feature_contract.py`): content 768, pitch 768, speaker 256.
+- **Frame alignment**: `F.interpolate(x.transpose(1, 2), size=target_frames, mode='linear').transpose(1, 2)` for content/pitch (see `inference/model_manager.py`).
+- Heavy optional deps (`tensorrt`, `demucs`, `fairseq`, `sounddevice`) are imported lazily or behind `*_AVAILABLE` flags, never unguarded at module top level.
+- Concurrency is threads, not asyncio; Socket.IO uses `eventlet` in production. Guard shared state with locks.
+- Every module uses `logger = logging.getLogger(__name__)`.
+- Changes to `requirements-runtime.txt`, `frontend/package-lock.json` or image digests must refresh `requirements.lock` in the same commit.
+- Atomic commits: one feature per commit; run the full test suite first (see Testing for its runtime).
 
-**Last full pytest run (2026-07-02, sha `0a4dc379`):** 4,613 tests, **4,540
-passed, 2 failed, 57 skipped, 1 xfailed, 13 errors** (2h18m,
-`reports/full_pytest_cov_20260702.log`).
-- All 13 errors are the `test_docker_deployment.py` suite (no local Docker).
-- Both failures are **fixed at HEAD**: the `test_platform_scripts` pair was the
-  `requirements.lock` hash going stale after adding `requests` (lock updated),
-  and the flaky `test_e2e_pipeline` speaker-sensitivity test is now
-  seed-pinned. Effective supported-lane pass rate at HEAD: 100%.
+## Testing
 
-**Coverage (measured 2026-07-02 with the run above):**
-- Overall **88%** (target 80% — met), inference **92%** (target 85% — met)
-- Models/Training 94%, Audio 93%, Evaluation/Monitoring/Profiles 91%,
-  Web 84%, Storage 97%, DB 100%; below-target outliers: swarm 27%, utils 66%
-  (operator tooling, not on the product path)
+- Tests don't depend on pytest plugins: run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, as `run_tests.sh` and CI do. Coverage is `coverage run -m pytest -p no:cov`, not pytest-cov.
+- The full suite (~4.6k tests) takes ~2h20m (2026-07-02 run); iterate with targeted files or `./run_tests.sh fast`. The 13 `tests/test_docker_deployment.py` errors are expected without local Docker.
+- Markers only filter (`smoke` <5 s, `slow` >30 s, `very_slow` >5 min; also `cuda`, `integration`, `performance`, `tensorrt`, `browser`, `benchmark`, `live_youtube`). GPU and dependency gating happens at runtime via `skipif(not torch.cuda.is_available())`, `importorskip` and `*_AVAILABLE`. Opt-ins: `AUTOVOICE_HQSVC_FULL=1`, `AUTOVOICE_LIVE_YOUTUBE_URL`, `AUTOVOICE_BROWSER_TESTS=1` (host-browser tests in `tests/test_browser_voice_profile_workflow.py`: need Xvfb `:99`, `xdotool`, `chromium-browser`; app URL from `AUTOVOICE_APP_URL`, default `http://localhost:3443`).
+- Fixtures (`tests/conftest.py`): `flask_app`/`client` (ML disabled), `flask_app_full`/`client_full`, `sample_audio` (5 s, 22.05 kHz, 440 + 880 Hz), `short_audio` (1 s, 16 kHz), `*_file` variants, `voice_cloner`, `singing_pipeline` (random-weight `SoVitsSvc`, content/pitch dim 768), `profile_store`, `profiles_dir`, multi-speaker fixtures. Autouse teardown resets separation hooks, leaked `sys.modules` shims, the CUDA cache and `karaoke_api` globals.
+- Mock heavy modules per test with `patch.dict(sys.modules, {"tensorrt": mock_or_None})`. Never assign to `sys.modules` directly or mock at import time (it breaks coverage).
+- Prefer synthetic audio generated in the test; real-audio fixtures must be short, referenced by a test, and rights-cleared. Assert real behavior (shapes, dtypes, non-NaN, device), not just the absence of exceptions.
+- Naming: `tests/test_<area>_<module>[_comprehensive|_coverage|_e2e].py`, with tests grouped in `Test*` classes.
+- No global `fail_under`; `scripts/run_remaining_module_coverage.py` enforces per-module minimums (80% for `web/app.py`, `web/persistence.py`, `web/utils.py`, core `training/*`, `models/pupu_vocoder.py`; 70% for `web/api.py`, `web/training_ui.py`).
+- Frontend has no unit-test runner, only Playwright: select elements with `getByTestId`; mock API helpers live in `frontend/e2e/support/mockApi.ts`.
 
-> The 2026-04-29 snapshot (4,490/12/53/13 at 63% stale coverage) is superseded
-> by the run above. Re-measure at the candidate commit before release claims.
+## Repo Hygiene
 
-### Test Patterns and Best Practices
-
-#### Fixtures (tests/conftest.py)
-```python
-# Audio fixtures - use generated samples, not real files
-@pytest.fixture
-def sample_audio():
-    """Generate 5-second test audio at 44.1kHz"""
-    sr = 44100
-    duration = 5.0
-    t = np.linspace(0, duration, int(sr * duration))
-    audio = np.sin(2 * np.pi * 440 * t).astype(np.float32)  # 440Hz tone
-    return audio, sr
-
-# Database fixtures - use in-memory SQLite
-@pytest.fixture
-def test_db():
-    """In-memory database for fast, isolated tests"""
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    return engine
-
-# Mock expensive ML models
-@pytest.fixture
-def mock_model():
-    """Mock model for fast tests without GPU"""
-    with patch('auto_voice.models.load_model') as mock:
-        mock.return_value = MagicMock()
-        yield mock
-```
-
-#### Test Organization
-```python
-# Group related tests in classes
-class TestPipelineInitialization:
-    """Tests for pipeline creation and configuration"""
-
-    def test_default_config(self, test_config):
-        """Test pipeline with default settings"""
-        pipeline = Pipeline(test_config)
-        assert pipeline.sample_rate == 44100
-
-    def test_gpu_device_selection(self, test_config):
-        """Test automatic GPU selection"""
-        pipeline = Pipeline(test_config)
-        assert pipeline.device.type == 'cuda'
-
-# Use parametrize for multiple inputs
-@pytest.mark.parametrize("input_len,expected", [
-    (100, 100),
-    (1000, 1000),
-    (10000, 10000)
-])
-def test_audio_processing(input_len, expected):
-    """Test with various audio lengths"""
-    audio = np.random.randn(input_len)
-    result = process(audio)
-    assert len(result) == expected
-```
-
-#### Mocking External Dependencies
-```python
-# Mock network calls
-@patch('requests.get')
-def test_youtube_download(mock_get):
-    """Test YouTube download without network"""
-    mock_get.return_value.status_code = 200
-    mock_get.return_value.content = b'fake audio data'
-
-    result = download_youtube('fake_url')
-    assert result is not None
-
-# Mock expensive ML operations
-@patch('auto_voice.inference.model_manager.load_model')
-def test_conversion_without_model(mock_load):
-    """Test conversion logic without loading real model"""
-    mock_load.return_value = MagicMock()
-
-    pipeline = ConversionPipeline()
-    result = pipeline.convert(audio, profile_id='test')
-    assert result.shape[0] > 0
-```
-
-#### Testing Strategies by Module
-
-**Inference Tests** (Target: 85% coverage):
-- Test all pipeline types (quality, realtime, streaming, TRT)
-- Mock model loading for fast tests, use `@pytest.mark.cuda` for real GPU tests
-- Test error paths (missing adapter, GPU OOM, invalid audio)
-- Verify output shapes, non-NaN values, and correct device placement
-
-**Audio Tests** (Target: 70% coverage):
-- Use generated synthetic audio (sine waves, white noise)
-- Mock external tools (demucs, pyannote) if not installed
-- Test edge cases (empty audio, single sample, very long audio)
-- Verify audio properties (sample rate, channels, duration)
-
-**Database Tests** (Target: 70% coverage):
-- Always use in-memory SQLite for speed and isolation
-- Test CRUD operations, constraints, cascades
-- Test transaction rollback on errors
-- Verify no file system side effects
-
-**Web API Tests** (Target: 80% coverage):
-- Use Flask test client (no server needed)
-- Test all endpoints (success, error responses, validation)
-- Test WebSocket events with SocketIO test client
-- Mock ML operations for fast execution
-
-**Integration Tests**:
-- Test complete workflows (upload → train → convert)
-- Use mocks for expensive operations
-- Mark as `@pytest.mark.slow` or `@pytest.mark.integration`
-- Verify end-to-end data flow
-
-#### Common Pitfalls to Avoid
-
-❌ **DON'T:**
-- Use real audio files from disk (slow, depends on file system)
-- Make network calls in tests (slow, unreliable)
-- Load real ML models in unit tests (slow, requires GPU)
-- Use time.sleep() for async tests (flaky, slow)
-- Test implementation details (brittle)
-
-✅ **DO:**
-- Generate synthetic test data in fixtures
-- Mock external dependencies (network, file system, ML models)
-- Use in-memory databases
-- Use async test utilities (pytest-asyncio)
-- Test behavior and contracts
-
-#### Coverage-Driven Development
-
-When adding new features:
-1. Write failing tests first (TDD)
-2. Implement minimum code to pass tests
-3. Refactor with tests as safety net
-4. Verify coverage with `pytest --cov`
-5. Aim for 80%+ coverage on new code
-
-When fixing bugs:
-1. Write test that reproduces bug
-2. Verify test fails
-3. Fix bug
-4. Verify test passes
-5. Check coverage didn't decrease
-
-#### Running Tests Efficiently
-
-```bash
-# Run tests in parallel (faster)
-pytest -n auto
-
-# Run only changed tests
-pytest --lf  # last failed
-pytest --ff  # failed first
-
-# Run with coverage
-pytest --cov=src/auto_voice --cov-report=html --cov-report=term
-
-# Skip slow tests for quick feedback
-pytest -m "not slow"
-
-# Run specific module tests
-pytest tests/test_inference*.py -v
-
-# Debug failing test
-pytest tests/test_foo.py::test_bar -vv --pdb
-```
-
-#### Test Performance Targets
-
-- Unit tests: <100ms per test
-- Integration tests: <1s per test
-- E2E tests: <5s per test
-- Full suite: <30 minutes
-- Smoke suite: <30 seconds
-
-## Configuration
-- `config/gpu_config.yaml` - GPU and server settings
-- `config/logging_config.yaml` - Logging configuration
-- Environment variables: `LOG_LEVEL`, `LOG_FORMAT`, `CUDA_VISIBLE_DEVICES`
-
-## Pre-trained Models
-Located in `models/pretrained/`:
-- `sovits5.0_main_1500.pth` - Main So-VITS model
-- `hifigan_ljspeech.ckpt` - HiFiGAN vocoder
-- `hubert-soft-0d54a1f4.pt` - HuBERT feature extractor
-
-## File Organization Rules
-- Source code: `/src`
-- Tests: `/tests`
-- Documentation: `/docs`
-- Scripts: `/scripts`
-- Configuration: `/config`
-- Examples: `/examples`
-
-## Critical Coding Rules
-- No fallback behavior: Always raise RuntimeError, never pass through silently
-- Speaker embedding: mel-statistics (mean+std of 128 mels = 256-dim, L2-normalized)
-- Frame alignment: F.interpolate(transpose(1,2), size=target) for content/pitch
-- PYTHONNOUSERSITE=1 always set for python commands
-- Tests must verify real behavior (shapes, non-NaN, correct types)
-- Atomic commits: one feature per commit, always run full test suite first
+- **Push regularly** to `origin` (GitHub): commit verified checkpoints on a feature branch and push them. Before each commit, run the targeted tests and GitNexus `detect_changes`.
+- Never commit `data/`, `reports/`, `output/`, `checkpoints/`, `models/pretrained/`, `*.pt`/`*.pth`/`*.ckpt`/`*.bin`, `.local/`, `frontend/dist`, `node_modules`, `.gitnexus` or agent-state dotfiles (policy: `docs/repo-hygiene.md`).
+- New files go under `src/`, `tests/`, `docs/`, `scripts/` or `config/`, not the repo root.
+- Changes inside `models/{seed-vc,meanvc,hq-svc}` belong to the submodules; only bump a gitlink on purpose.
+- Readiness claims must cite artifacts whose embedded git SHA matches the candidate commit (`scripts/run_completion_matrix.py` → `reports/completion/`); `reports/**/latest/` is a convenience copy, not evidence.
+- TensorRT engines are tied to GPU arch and TRT version; never copy `.engine` files between the Thor and x86 hosts (the tracked `models/*/artifacts/tensorrt/*.engine` are Thor builds).
+- Ports: dev backend 10600, Vite 3443, Playwright 4273, live-test backend 5051, compose backend 10001 / frontend 3000 / Prometheus 10002 / Grafana 10003. Avoid 8000–8004.
+- Task tracking uses `bd` (beads; `.beads/issues.jsonl`).
 
 <!-- gitnexus:start -->
-# GitNexus — Code Intelligence
+## GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **AutoVoice** (28860 symbols, 47966 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **autovoice** (22200 symbols, 53233 relationships, 577 execution flows).
 
-> Index stale? Run `node .gitnexus/run.cjs analyze` from the project root — it auto-selects an available runner. No `.gitnexus/run.cjs` yet? `npx gitnexus analyze` (npm 11 crash → `npm i -g gitnexus`; #1939).
+> Index stale? Run `node .gitnexus/run.cjs analyze --index-only`. No runner? `npx`, `bunx`, or `pnpm dlx`: `bunx gitnexus@latest analyze` (#1939).
+> Check staleness.status and branch/lastCommit when present. Re-index only if behind or diverged.
+> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path; Hub `owner/repo@branch` or ID). Local MCP/CLI only: scope and merge-base examples. Hub `detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})` uses listed files, not a Git diff.
 
-## Always Do
+### Always Do
 
-- **MUST run impact analysis before editing any symbol.** Before modifying a function, class, or method, run `impact({target: "symbolName", direction: "upstream"})` and report the blast radius (direct callers, affected processes, risk level) to the user.
-- **MUST run `detect_changes()` before committing** to verify your changes only affect expected symbols and execution flows. For regression review, compare against the default branch: `detect_changes({scope: "compare", base_ref: "main"})`.
-- **MUST warn the user** if impact analysis returns HIGH or CRITICAL risk before proceeding with edits.
-- When exploring unfamiliar code, use `query({query: "concept"})` to find execution flows instead of grepping. It returns process-grouped results ranked by relevance.
-- When you need full context on a specific symbol — callers, callees, which execution flows it participates in — use `context({name: "symbolName"})`.
+- **MUST run impact before code/config/test edits.** Use `impact({target: "symbolName", direction: "upstream", repo: "<repo>"})` or `node .gitnexus/run.cjs impact "symbolName" --direction upstream --repo .`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.
+- **MUST analyze changes before commit.** Run `detect_changes({scope: "all", repo: "<repo>"})` or `node .gitnexus/run.cjs detect-changes --scope all --repo .`. `partial: true` or `truncated: true` means incomplete; rerun even if zero. For regression review, fetch target branch "main" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "<repo>"})` or `node .gitnexus/run.cjs detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .`.
+- MUST warn on HIGH/CRITICAL `risk` pre-edit; never use `riskSharedAxes` to waive a HIGH/CRITICAL `risk` warning. MCP File omits axes; Graph-RAG expands File.
+- **MUST treat `risk: UNKNOWN` as unresolved, not as low.** The index may miss plain-object property access, dynamic dispatch, or cross-language calls. Read `impact`'s `riskNote` and confirm with text search before edits/deletes; zero alone is inconclusive.
+- **MUST use `query({search_query: "concept", repo: "<repo>"})` for concepts/flows, `context({name: "symbolName", repo: "<repo>"})` for a named symbol, or `impact` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/`UNKNOWN`/literals.
+- `explain({target: "fileOrSymbol", repo: "<repo>"})` shows taint (source→sink; needs `analyze --pdg`).
 
-## Never Do
+### Never Do
 
-- NEVER edit a function, class, or method without first running `impact` on it.
-- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis.
-- NEVER rename symbols with find-and-replace — use `rename` which understands the call graph.
-- NEVER commit changes without running `detect_changes()` to check affected scope.
+- NEVER edit code/config/tests without MCP/CLI impact.
+- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis, and never read `UNKNOWN` as an all-clear: verify it by other means.
+- NEVER rename symbols with find-and-replace — use `rename` with `dry_run: true`, review semantic spans and coverage, then apply with `dry_run: false` and its `plan_token`.
+- NEVER commit before MCP/CLI graph change analysis.
 
-## Resources
+### Resources
 
 | Resource | Use for |
-|----------|---------|
-| `gitnexus://repo/AutoVoice/context` | Codebase overview, check index freshness |
-| `gitnexus://repo/AutoVoice/clusters` | All functional areas |
-| `gitnexus://repo/AutoVoice/processes` | All execution flows |
-| `gitnexus://repo/AutoVoice/process/{name}` | Step-by-step execution trace |
+| --- | --- |
+| `gitnexus://repo/autovoice/context` | Overview and index freshness |
+| `gitnexus://repo/autovoice/clusters` | All functional areas |
+| `gitnexus://repo/autovoice/processes` | All execution flows |
+| `gitnexus://repo/autovoice/process/{name}` | Step-by-step execution trace |
 
-## CLI
+### CLI
 
 | Task | Read this skill file |
-|------|---------------------|
-| Understand architecture / "How does X work?" | `.claude/skills/gitnexus/gitnexus-exploring/SKILL.md` |
-| Blast radius / "What breaks if I change X?" | `.claude/skills/gitnexus/gitnexus-impact-analysis/SKILL.md` |
-| Trace bugs / "Why is X failing?" | `.claude/skills/gitnexus/gitnexus-debugging/SKILL.md` |
-| Rename / extract / split / refactor | `.claude/skills/gitnexus/gitnexus-refactoring/SKILL.md` |
-| Tools, resources, schema reference | `.claude/skills/gitnexus/gitnexus-guide/SKILL.md` |
-| Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus/gitnexus-cli/SKILL.md` |
+| --- | --- |
+| Understand architecture / "How does X work?" | `.claude/skills/gitnexus-exploring/SKILL.md` |
+| Blast radius / "What breaks if I change X?" | `.claude/skills/gitnexus-impact-analysis/SKILL.md` |
+| Trace bugs / "Why is X failing?" | `.claude/skills/gitnexus-debugging/SKILL.md` |
+| Rename / extract / split / refactor | `.claude/skills/gitnexus-refactoring/SKILL.md` |
+| Tools, resources, schema reference | `.claude/skills/gitnexus-guide/SKILL.md` |
+| Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus-cli/SKILL.md` |
 
 <!-- gitnexus:end -->

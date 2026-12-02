@@ -28,7 +28,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--require-env",
         action="store_true",
-        help="Fail if the current interpreter is not the canonical autovoice-thor env",
+        help=(
+            "Fail if the current interpreter is not the canonical env for this "
+            "architecture (autovoice-thor on aarch64, autovoice-x86 on x86_64; "
+            "override with AUTOVOICE_ENV_NAME)"
+        ),
     )
     parser.add_argument(
         "--require-tensorrt",
