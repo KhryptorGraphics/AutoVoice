@@ -6,7 +6,8 @@
 ## Corpus (`experiments/build_corpus_v8.py`)
 
 - 340 real 10 s chunks: `brandy.mp4` clips, singing videos 1-5 and 7, one more
-  singing video and six iPhone takes of 4 September that were not in the profile.
+  singing video and six iPhone takes of the evening of 4 September (stamped
+  5 September UTC) that were not in the profile.
 - 164 WORLD +12/+16 st copies, and the 7 chunks with real singing at or above
   550 Hz written three times.
 - Arm `world`: that base (518 files). Arm `comb`: base plus 116 octave-up comb
@@ -44,7 +45,9 @@ lower is better. Steps are optimizer steps past `G_389`.
 | comb | 1640 | 40.1 [33.6, 49.1] | 56.6 [48.8, 65.0] | 545 |
 | comb | 2000 | 57.5 [54.2, 62.5] | 63.8 [57.4, 75.9] | 506 |
 
-- `comb` drops less than `world` at all five step budgets.
+- `comb` has the lower mean dropout at all five step budgets, but the ranges
+  overlap at two of them (about 1200 and 2000 steps). One source song: a lead
+  to test, not a result.
 - `comb` 1640 is closest: less inharmonic than `G_389` (ranges disjoint), dropout
   overlapping but not lower.
 - Every candidate is cleaner than `G_389` lower down: inharmonic excess 33-55%
