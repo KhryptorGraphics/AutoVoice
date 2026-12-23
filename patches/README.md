@@ -61,7 +61,7 @@ Reapply after an upgrade:
     cp cluster/__init__.py cluster/__init__.py.orig
     patch -p0 < <repo>/patches/svcfork_cluster_torch_load.patch
 
-## svcfork_numpy_fromstring.patch (remote-only, RTX 5090 gpuhub box)
+## svcfork_numpy2_plot.patch (needed on x86_64)
 
 `utils.py`'s `plot_spectrogram_to_numpy`/`plot_data_to_numpy` (used by
 `train.py`'s periodic TensorBoard image logging) call
@@ -72,15 +72,19 @@ box (numpy 2.5.2) on the first `log_interval` boundary of a from-scratch
 `svc train` run — would affect ANY training run on that environment, unrelated
 to this session's MRD/uv-contract changes.
 
-Same `so-vits-svc-fork==4.2.30` version string on both machines, but the LOCAL
-Thor install's `utils.py` already used `frombuffer` at this exact line - the
-PyPI wheel was evidently rebuilt under an unchanged version tag at some point
-between the two installs. Fixed by copying the already-correct pattern:
-`np.frombuffer(fig.canvas.tostring_argb(), dtype=np.uint8)` (frombuffer takes
-no `sep` kwarg). Not carried as a `.patch` file since it only reproduces what
-a normal `pip install so-vits-svc-fork` already gives on this repo's own Thor
-env - reapply by diffing against a fresh install if a from-scratch remote box
-pulls the older wheel variant again.
+Same `so-vits-svc-fork==4.2.30` version string on every machine, but the Thor
+install's `utils.py` already used `frombuffer` at these lines, while the x86_64
+installs (the gpuhub box and the RTX 5080 laptop, 2026-12-23) have
+`fromstring`: training there dies at step 100. Apply from the package dir:
+
+    patch -p1 < <repo>/patches/svcfork_numpy2_plot.patch
+
+## svcfork_keyshift_cond.patch: crop loop (2026-12-23)
+
+`dataset.py`'s random crop slices every key on the time axis, so `keyshift`
+(one value per utterance) must be skipped like `spk`. The patch file described
+this but did not carry the hunk; without it any clip over 800 frames (9.3 s)
+fails with `stack expects each tensor to be equal size`. It does now.
 
 ## svcfork_crepe_periodicity_uv.patch (2026-09-04)
 

@@ -1,0 +1,25 @@
+# NumPy 2 removed the binary mode of np.fromstring. The fork only uses it to
+# rasterise the TensorBoard spectrogram plots, but training calls those every
+# log_interval steps and on validation, so `svc train` dies at step 100.
+# Apply from site-packages/so_vits_svc_fork:  patch -p1 < svcfork_numpy2_plot.patch
+
+--- a/utils.py	2026-12-23 09:30:45.527542450 -0600
++++ b/utils.py	2026-12-23 09:30:45.528669291 -0600
+@@ -369,7 +369,7 @@
+     plt.tight_layout()
+ 
+     fig.canvas.draw()
+-    data = np.fromstring(fig.canvas.tostring_argb(), dtype=np.uint8, sep="")
++    data = np.frombuffer(fig.canvas.tostring_argb(), dtype=np.uint8).copy()
+     data = data.reshape(fig.canvas.get_width_height()[::-1] + (4,))
+     plt.close()
+     return data
+@@ -416,7 +416,7 @@
+     plt.tight_layout()
+ 
+     fig.canvas.draw()
+-    data = np.fromstring(fig.canvas.tostring_argb(), dtype=np.uint8, sep="")
++    data = np.frombuffer(fig.canvas.tostring_argb(), dtype=np.uint8).copy()
+     data = data.reshape(fig.canvas.get_width_height()[::-1] + (4,))
+     plt.close()
+     return data

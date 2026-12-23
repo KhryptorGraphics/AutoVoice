@@ -682,6 +682,9 @@ pitch-tracked make-up gain in the pipeline would test whether Loss 2 is level or
 Loss 1 is the project's long-running brightness thread and interacts with the
 `fmax`-tracks-fresh-data-volume finding above.
 
+**2026-12-23:** a retrain on a high-register corpus did not beat the served `G_389`;
+not promoted (`docs/v8-highreg-arms.md`).
+
 ### The listening set (this is the instrument that settles the attribution)
 
 GUI History tab. Nothing here changes the model or the registry; the restorations are the

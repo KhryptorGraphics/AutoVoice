@@ -63,12 +63,12 @@
  
  import torch
  import torch.nn as nn
-@@ -11,6 +12,18 @@
+@@ -11,7 +12,19 @@
  
  from .hparams import HParams
  
 +_KS_RE = re.compile(r"_(?:ks|up)(-?\d+)")
-+
+ 
 +
 +def _keyshift_of(path) -> float:
 +    """Semitones this file was pitch-shifted by, read from its name.
@@ -79,9 +79,10 @@
 +    m = _KS_RE.search(str(path))
 +    return float(m.group(1)) if m else 0.0
 +
- 
++
  class TextAudioDataset(Dataset):
      def __init__(self, hps: HParams, is_validation: bool = False):
+         self.datapaths = [
 @@ -26,6 +39,7 @@
      def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
          with Path(self.datapaths[index]).open("rb") as f:
@@ -90,6 +91,15 @@
  
          # cut long data randomly
          spec_len = data["mel_spec"].shape[1]
+@@ -36,7 +50,7 @@
+             for key in data.keys():
+                 if key == "audio":
+                     data[key] = data[key][:, start * hop_len : end * hop_len]
+-                elif key == "spk":
++                elif key in ("spk", "keyshift"):  # per utterance, not per frame
+                     continue
+                 else:
+                     data[key] = data[key][..., start:end]
 @@ -61,7 +75,9 @@
          lengths = torch.tensor([b["mel_spec"].shape[1] for b in batch]).long()
          results = {}
